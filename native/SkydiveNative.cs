@@ -827,6 +827,7 @@ namespace SkydiveNative
             IntPtr bestHwnd = IntPtr.Zero;
             string bestName = "";
             int bestScore = int.MinValue;
+            var pidCache = new Dictionary<uint, string>();
 
             EnumWindows((hWnd, lParam) =>
             {
@@ -837,8 +838,13 @@ namespace SkydiveNative
 
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
-                string proc = "";
-                try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                string proc;
+                if (!pidCache.TryGetValue(pid, out proc))
+                {
+                    proc = "";
+                    try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                    pidCache[pid] = proc;
+                }
                 if (string.IsNullOrEmpty(proc)) return true;
 
                 int procScore = ScoreTextMatch(proc, query, needles);
@@ -856,12 +862,12 @@ namespace SkydiveNative
                 int finalScore = int.MinValue;
                 string tag = "";
 
-                // 可见/最小化的正常尺寸窗口（进程名命中优先于纯标题命中）
+                // 可见/最小化的正常尺寸窗口（精确进程名命中永远高于快捷方式重复启动；仅局部标题命中不压过精确快捷方式）
                 if ((vis || icon) && (icon || (w >= 200 && h >= 120)))
                 {
                     if (procScore > int.MinValue)
                     {
-                        finalScore = procScore + 40;
+                        finalScore = Math.Max(baseScore, procScore) + (procScore >= 900 ? 60 : 40);
                     }
                     else
                     {
@@ -873,10 +879,10 @@ namespace SkydiveNative
                         }
                     }
                 }
-                // 系统托盘隐藏主窗口（进程名命中且具主窗口尺寸）
-                else if (procScore > int.MinValue && !vis && !icon && w >= 300 && h >= 200 && r.left > -10000 && r.top > -10000)
+                // 系统托盘隐藏主窗口（进程名命中且具主窗口尺寸，兼容微信 295x387 等紧凑登录窗）
+                else if (procScore > int.MinValue && !vis && !icon && w >= 240 && h >= 180 && r.left > -10000 && r.top > -10000)
                 {
-                    finalScore = procScore + 20;
+                    finalScore = Math.Max(baseScore, procScore) + (procScore >= 900 ? 55 : 20);
                     tag = " (tray)";
                 }
 
@@ -897,6 +903,7 @@ namespace SkydiveNative
         private static List<string> ListOpenAppSummary()
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pidCache = new Dictionary<uint, string>();
             var list = new List<string>();
             EnumWindows((hWnd, lParam) =>
             {
@@ -907,8 +914,13 @@ namespace SkydiveNative
                 if (string.IsNullOrEmpty(title)) return true;
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
-                string proc = "";
-                try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                string proc;
+                if (!pidCache.TryGetValue(pid, out proc))
+                {
+                    proc = "";
+                    try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                    pidCache[pid] = proc;
+                }
                 if (string.IsNullOrEmpty(proc) || proc == "TextInputHost" || proc == "SystemSettings") return true;
                 string key = proc == "ApplicationFrameHost" ? ("UWP:" + title) : proc;
                 if (seen.Add(key) && list.Count < 14)
