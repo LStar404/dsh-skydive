@@ -704,26 +704,19 @@ test('Regression: abort_approval never deadlocks in awaiting_approval, retarget 
   await engine2.dispose()
 })
 
-test('Soft Barge-in ignores ambient filler speech with ZERO interruption while running, and injects TRAY_RUNNING + APP_ALREADY_RUNNING', async () => {
+test('Soft Barge-in ignores ambient filler speech with ZERO interruption while running, and injects TRAY_RUNNING context', async () => {
   const fakeNative = new FakeNative([
     { openApps: ['msedge(Browser)'], trayApps: ['Weixin(微信)'] },
     { openApps: ['msedge(Browser)'], trayApps: ['Weixin(微信)'] },
   ])
-  fakeNative.act = async (payload) => {
-    fakeNative.actions.push(payload)
-    if (payload.action === 'focus') {
-      return { ok: true, action: 'focus', launched: false, alreadyRunning: true, matched: 'Weixin (running)', note: 'process_already_running_skip_relaunch', ms: 4 }
-    }
-    return { ok: true, action: payload.action, ms: 2 }
-  }
 
   const host = createFakeHost({
     llmChunksByCall: [
       [
-        { type: 'text-delta', text: 'f 微信\n', delayMs: 60 },
+        { type: 'text-delta', text: 'c 920 980\n', delayMs: 60 },
       ],
       [
-        { type: 'text-delta', text: 'done 已知微信已在运行\n' },
+        { type: 'text-delta', text: 'done 已点击托盘微信图标\n' },
       ],
     ],
   })
@@ -744,11 +737,9 @@ test('Soft Barge-in ignores ambient filler speech with ZERO interruption while r
   const snap = await started.promise
   assert.equal(snap.status, 'completed')
 
-  // 验证 TRAY_RUNNING 与 APP_ALREADY_RUNNING 真实注入给模型
+  // 验证 TRAY_RUNNING 真实注入给模型（供纯视觉+点击决策）
   const prompt1 = host.llmCalls[0].messages[0].content.at(-1).text
-  const prompt2 = host.llmCalls[1].messages[0].content.at(-1).text
   assert.match(prompt1, /TRAY_RUNNING: Weixin\(微信\)/)
-  assert.match(prompt2, /APP_ALREADY_RUNNING:/)
 
   await engine.dispose()
 })

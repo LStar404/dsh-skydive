@@ -424,7 +424,7 @@ test('Pure wait steps use generous loading budget without tripping maxStuckSteps
   ])
   const host = createFakeDshHost({
     llmChunksByCall: [
-      [{ type: 'text-delta', text: 'f steam\n' }],
+      [{ type: 'text-delta', text: 'k win\n' }],
       [{ type: 'text-delta', text: 'w 1200\n' }],
       [{ type: 'text-delta', text: 'w 1200\n' }],
       [{ type: 'text-delta', text: 'w 1200\n' }],
@@ -438,8 +438,8 @@ test('Pure wait steps use generous loading budget without tripping maxStuckSteps
   const snap = await engine.runToCompletion('在 Steam 搜索博德之门', { maxStuckSteps: 2, maxWaitSteps: 10 })
   assert.equal(snap.status, 'completed')
   assert.equal(snap.summary, 'Steam 加载并搜索完成')
-  assert.equal(fakeNative.actions[0].action, 'focus')
-  assert.equal(fakeNative.actions[0].query, 'steam')
+  assert.equal(fakeNative.actions[0].action, 'key')
+  assert.equal(fakeNative.actions[0].combo, 'win')
   assert.match(host.llmCalls[0].messages[0].content.at(-1).text, /OPEN_APPS: steam\(Steam\)/)
   await engine.dispose()
 })

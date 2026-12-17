@@ -197,4 +197,6 @@ test('Inline say and model-initiated confirm DSL commands parse and format clean
 
   assert.equal(parseCommandLine('say   '), null)
   assert.equal(parseCommandLine('confirm'), null)
+  assert.equal(parseCommandLine('f explorer'), null)
+  assert.equal(parseCommandLine('focus 微信'), null)
 })
