@@ -17,9 +17,10 @@
 
 1. **强制关闭思考（`reasoningEffort: 'off'`）**
    - 直接调用 DSH 宿主 `ctx.llm.stream({ reasoningEffort: 'off' })`，底层映射为 `thinking: { type: 'disabled' }`——免另配 API Key、跳过全部思维链直降 TTFT 首字延迟，且**绝不影响**你正常 DSH 对话的思考深度配置。
-2. **极简流式微指令 + 边吐边执行（纯视觉 + 原生键鼠）**
-   - 采用超紧凑纯文本单行协议（`c 650 880`、`t 你好`、`k win+e`、`d x1 y1 x2 y2`、`say 正在填写第2页`、`confirm 确认覆盖`、`next`）替代冗长 JSON Tool Call，零黑盒切窗猜测。
-   - 在模型吐字途中抢跑执行（`begin` 预移光标 + `delta` 流式打字），配合后台帧预采、`LockBits` 真实像素差分、1:1 局部放大镜与 UIA 焦点文本回读校验。
+2. **极简流式微指令 + 边吐边执行（纯视觉 + 原生键鼠 / 可选 Dexter-1 双脑）**
+   - 采用超紧凑纯文本单行协议（`c 650 880`、`t 你好`、`k win+e`、`d x1 y1 x2 y2`、`say 正在填写第2页`、`confirm 确认覆盖`、`replan 弹出登录框`、`next`）替代冗长 JSON Tool Call，零黑盒切窗猜测。
+   - 借鉴 `Steelman-Labs/dexter`：**`BatchStatus.HELD` 严格批次挂起**（同轮任一动作失败/受阻立即截断后续 `type/enter` 防错位误敲）、**最近光标轨迹（`CURSOR_TRAIL`）+ 常驻 1:1 光标放大镜**、**追加式任务偏好笔记（`n +<偏好>` / `TASK_NOTES`）**，以及 **`replan` 遇阻即刻回调大脑重规划**。
+   - **可选 System 1 / System 2 双脑加速（`Dexter-1 0.8B`）**：原生零依赖实现 `vla_protocol v106`（MessagePack over WebSocket，`lib/dexter-motor.js`）。开启后 DSH 大脑只发语义级 `p <目标>` 与键盘操作，本机 NVIDIA CUDA 上运行的开源 `Dexter-1 0.8B` 以 **~134ms / 5Hz + 30Hz 平滑轨迹** 接管鼠标点击与拖拽。
    - 内置**长程里程碑规划器（`lib/planner.js`）**：多步复杂任务（如从零制作多页 PPT）自动拆解为 `[DONE] / --> [CURRENT] / [TODO]` 清单，支持执行中途通过语音实时插改/追加步骤。
 3. **Win32 双层亚像素屏幕绘制（动作 HUD + 人类手绘画圈）**
    - **AI 动作视觉反馈 HUD**：点击/拖拽时以局部紧致位图（`~0.5ms` 渲染、热路径异步派发 `0.1ms`）实时画出点击波纹与拖拽轨迹箭头，开启 `WDA_EXCLUDEFROMCAPTURE` 对 AI 截屏 **0 像素泄漏**。
@@ -89,8 +90,10 @@ npm run install:dsh
 
 ```text
 DSH 前端 (20ms Soft-VAD + 语音控制) ──POST /skydive/*──▶ DSH 插件宿主 (Cordis)
-                                                          ├── lib/engine.js        (单轮状态机 + 流式抢跑 + UIPI 守卫 + HUD 联动)
-                                                          ├── lib/planner.js       (长程里程碑拆解 + 中途语音动态改计划)
+                                                          ├── lib/engine.js        (单轮状态机 + BatchStatus.HELD + 光标轨迹 + HUD 联动)
+                                                          ├── lib/planner.js       (长程里程碑拆解 + replan 重规划 + 中途语音改计划)
+                                                          ├── lib/dexter-motor.js  (可选 System-1 Dexter-1 0.8B vla_protocol v106 客户端)
+                                                          ├── lib/msgpack-lite.js  (零依赖标准 MessagePack 编解码)
                                                           ├── lib/llm-fast.js      (ctx.llm.stream 禁思考 + 外部 Omni 音频直通)
                                                           ├── lib/voice.js         (SenseVoiceSmall 转写 + 零关键字语义理解器)
                                                           ├── lib/protocol.js      (极简文本 DSL + say/confirm/next 流式解析)

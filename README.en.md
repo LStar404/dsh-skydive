@@ -17,9 +17,10 @@ Built with **zero external npm dependencies**, hardcoded **Thinking OFF** (`reas
 
 1. **Strictly Thinking OFF (`reasoningEffort: 'off'`)**
    - Calls DSH's native `ctx.llm.stream({ reasoningEffort: 'off' })`, which maps to `thinking: { type: 'disabled' }` under the hood — zero extra API keys, zero chain-of-thought latency overhead, and **zero impact** on your normal DSH chat thinking settings.
-2. **Minimalist Streaming Micro-Actions & Overlap Execution (Pure Visual + Native Input)**
-   - Uses a compact single-line text DSL (`c 650 880`, `t hello`, `k win+e`, `d x1 y1 x2 y2`, `say Filling slide 2`, `confirm Overwrite file?`, `next`) instead of verbose JSON tool calls or brittle black-box window macros.
-   - Executes actions while tokens are still streaming (`begin` cursor pre-positioning + `delta` live typing), paired with background frame prefetching, objective `LockBits` pixel diff, 1:1 native zoom inset, and UIA focus text readback verification.
+2. **Minimalist Streaming Micro-Actions & Optional Dexter-1 Dual-Brain Motor**
+   - Uses a compact single-line text DSL (`c 650 880`, `t hello`, `k win+e`, `d x1 y1 x2 y2`, `say Filling slide 2`, `confirm Overwrite file?`, `replan Login modal blocking`, `next`) instead of verbose JSON tool calls or brittle black-box window macros.
+   - Adopts key real-time VLA reliability patterns inspired by `Steelman-Labs/dexter`: strict **`BatchStatus.HELD`** failure cut-off (prevents later `type`/`enter` commands from misfiring when an earlier step fails), **rolling `CURSOR_TRAIL` + proactive 1:1 cursor zoom**, **appendable `TASK_NOTES` preferences (`n +<pref>`)**, and instant **`replan`** on blocked subgoals.
+   - **Optional System-1 / System-2 Dual-Brain Acceleration (`Dexter-1 0.8B`)**: zero-dependency native `vla_protocol v106` client (`lib/dexter-motor.js` + `lib/msgpack-lite.js`) over WebSocket (`ws://127.0.0.1:8765/ws`). The DSH Brain emits semantic `p <target>` batches alongside typing/hotkeys while a local CUDA `Dexter-1 0.8B` motor cortex drives the mouse at **~134ms / 5Hz with 30Hz smooth playback**.
    - **Long-Horizon Milestone Planner (`lib/planner.js`)**: breaks complex multi-step workflows (e.g., creating multi-slide PowerPoint decks) into a `[DONE] / --> [CURRENT] / [TODO]` checklist with live mid-flight voice plan revision.
 3. **Dual-Layer Sub-Pixel Win32 Screen Overlay (Action HUD + Interactive Screen Circling)**
    - **AI Visual Feedback HUD**: draws tight-bounds click ripples and drag arrows (`~0.5ms` render, `0.1ms` async hot-path dispatch) with `WDA_EXCLUDEFROMCAPTURE` enabled (**0 pixel leakage** into AI screenshots).
@@ -89,8 +90,10 @@ After linking locally, run `pnpm install` once inside your DSH profile directory
 
 ```text
 DSH Client (20ms Soft-VAD + Voice UI) ──POST /skydive/*──▶ DSH Host Plugin (Cordis)
-                                                             ├── lib/engine.js       (1-turn state machine + overlap queue + UIPI + HUD)
-                                                             ├── lib/planner.js      (long-horizon checklist + live voice plan revision)
+                                                             ├── lib/engine.js       (1-turn state machine + BatchStatus.HELD + cursor trail + HUD)
+                                                             ├── lib/planner.js      (long-horizon checklist + replan + live voice revision)
+                                                             ├── lib/dexter-motor.js (optional System-1 Dexter-1 0.8B vla_protocol v106 client)
+                                                             ├── lib/msgpack-lite.js (zero-dependency RFC MessagePack encoder/decoder)
                                                              ├── lib/llm-fast.js     (ctx.llm.stream Thinking OFF + Omni audio-in)
                                                              ├── lib/voice.js        (SenseVoiceSmall STT + zero-keyword semantic router)
                                                              ├── lib/protocol.js     (minimalist line DSL + say/confirm/next parser)

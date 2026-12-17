@@ -1349,6 +1349,27 @@ namespace SkydiveNative
                         MoveNorm(GetInt(req, "x", 500), GetInt(req, "y", 500));
                         break;
 
+                    case "mouse_down":
+                    case "mouse_up":
+                    {
+                        int x = GetInt(req, "x", -1);
+                        int y = GetInt(req, "y", -1);
+                        if (x >= 0 && y >= 0) MoveNorm(x, y);
+                        bool isRight = GetString(req, "button", "left").Equals("right", StringComparison.OrdinalIgnoreCase);
+                        bool isDown = action == "mouse_down";
+                        if (isRight)
+                        {
+                            Interlocked.Exchange(ref _rightMouseHeld, isDown ? 1 : 0);
+                            SendMouseFlags(isDown ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP, 0);
+                        }
+                        else
+                        {
+                            Interlocked.Exchange(ref _leftMouseHeld, isDown ? 1 : 0);
+                            SendMouseFlags(isDown ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP, 0);
+                        }
+                        break;
+                    }
+
                     case "click":
                     case "double_click":
                     case "right_click":
