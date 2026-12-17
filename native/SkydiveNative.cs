@@ -41,9 +41,11 @@ namespace SkydiveNative
         private static volatile int _leftMouseHeld = 0;
         private static volatile int _rightMouseHeld = 0;
         private static volatile int _petVisible = 0;
+        private static volatile int _annotateInteractive = 0;
         private static Rectangle _petScreenBounds = Rectangle.Empty;
         private static readonly object PetBoundsLock = new object();
         private static DesktopPetHost _petHost = null;
+        private static ScreenOverlayHost _overlayHost = null;
 
         private static IntPtr _kbHook = IntPtr.Zero;
         private static IntPtr _msHook = IntPtr.Zero;
@@ -261,6 +263,18 @@ namespace SkydiveNative
         [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr hDC);
         [DllImport("user32.dll", SetLastError = true)] private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
         [DllImport("user32.dll")] private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+        [DllImport("user32.dll", SetLastError = true)] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll", SetLastError = true)] private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const int GWL_EXSTYLE = -20;
+        private const int SW_SHOWNOACTIVATE = 4;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_FRAMECHANGED = 0x0020;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+        private const uint WDA_NONE = 0x00000000;
         private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
         private const int ULW_ALPHA = 0x02;
         private const byte AC_SRC_OVER = 0x00;
@@ -372,6 +386,7 @@ namespace SkydiveNative
             }
 
             _running = 0;
+            try { if (_overlayHost != null) _overlayHost.Dispose(); } catch { }
             try { if (_petHost != null) _petHost.Dispose(); } catch { }
             if (_hookThreadId != 0)
             {
@@ -398,7 +413,7 @@ namespace SkydiveNative
 
         private static IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && _armed == 1 && _injecting == 0)
+            if (nCode >= 0 && _injecting == 0)
             {
                 int msg = wParam.ToInt32();
                 if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
@@ -406,15 +421,23 @@ namespace SkydiveNative
                     var info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
                     if (info.dwExtraInfo != SKYD_EXTRA_TAG)
                     {
-                        if (info.vkCode == VK_ESCAPE)
+                        if (_annotateInteractive == 1 && info.vkCode == VK_ESCAPE)
                         {
-                            TriggerPreempt("esc_abort");
+                            try { if (_overlayHost != null) _overlayHost.Clear("annotation"); } catch { }
+                            return CallNextHookEx(_kbHook, nCode, wParam, lParam);
                         }
-                        else if (info.vkCode == VK_SPACE &&
-                                 (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
-                                 (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)
+                        if (_armed == 1)
                         {
-                            TriggerPreempt("hotkey_abort");
+                            if (info.vkCode == VK_ESCAPE)
+                            {
+                                TriggerPreempt("esc_abort");
+                            }
+                            else if (info.vkCode == VK_SPACE &&
+                                     (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                                     (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)
+                            {
+                                TriggerPreempt("hotkey_abort");
+                            }
                         }
                     }
                 }
@@ -432,6 +455,10 @@ namespace SkydiveNative
                     var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
                     if (info.dwExtraInfo != SKYD_EXTRA_TAG)
                     {
+                        if (_annotateInteractive == 1)
+                        {
+                            return CallNextHookEx(_msHook, nCode, wParam, lParam);
+                        }
                         if (_petVisible == 1)
                         {
                             Rectangle pb;
@@ -588,8 +615,24 @@ namespace SkydiveNative
                 case "pet_hide":
                     return HandlePetHide();
 
+                case "overlay_draw":
+                    return HandleOverlayDraw(req);
+
+                case "overlay_annotate":
+                    return HandleOverlayAnnotate(req);
+
+                case "overlay_clear":
+                    return HandleOverlayClear(req);
+
+                case "overlay_status":
+                    return HandleOverlayStatus();
+
+                case "overlay_probe":
+                    return HandleOverlayProbe(req);
+
                 case "shutdown":
                     Interlocked.Exchange(ref _armed, 0);
+                    try { if (_overlayHost != null) _overlayHost.Clear("all"); } catch { }
                     try { if (_petHost != null) _petHost.HidePet(); } catch { }
                     return new Dictionary<string, object> { { "ok", true } };
 
@@ -2056,6 +2099,381 @@ namespace SkydiveNative
             try { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE); } catch { }
         }
 
+        internal static void SetCaptureExcluded(IntPtr hwnd, bool exclude)
+        {
+            try { SetWindowDisplayAffinity(hwnd, exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE); } catch { }
+        }
+
+        internal static void SetWindowClickThrough(IntPtr hwnd, bool clickThrough)
+        {
+            try
+            {
+                const int WS_EX_TRANSPARENT = 0x00000020;
+                int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+                int next = clickThrough ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
+                if (next != ex)
+                {
+                    SetWindowLong(hwnd, GWL_EXSTYLE, next);
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
+            }
+            catch { }
+        }
+
+        internal static void ShowTopMostNoActivate(IntPtr hwnd, Rectangle bounds)
+        {
+            try
+            {
+                SetWindowPos(hwnd, HWND_TOPMOST, bounds.Left, bounds.Top, Math.Max(1, bounds.Width), Math.Max(1, bounds.Height), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            catch { }
+        }
+
+        internal static Rectangle ResolveOverlayMonitorBounds()
+        {
+            if (!_lastMonitorBounds.IsEmpty && _lastMonitorBounds.Width > 0 && _lastMonitorBounds.Height > 0)
+            {
+                return _lastMonitorBounds;
+            }
+            return Screen.PrimaryScreen.Bounds;
+        }
+
+        internal static Point NormToScreenPoint(int normX, int normY, Rectangle b)
+        {
+            int nx = ClampNorm(normX);
+            int ny = ClampNorm(normY);
+            int px = b.Left + (int)Math.Round((nx / 1000.0) * Math.Max(1, b.Width - 1));
+            int py = b.Top + (int)Math.Round((ny / 1000.0) * Math.Max(1, b.Height - 1));
+            return new Point(px, py);
+        }
+
+        internal static Point ScreenToNormPoint(int screenX, int screenY, Rectangle b)
+        {
+            int nx = ClampNorm((int)Math.Round(((screenX - b.Left) * 1000.0) / Math.Max(1, b.Width - 1)));
+            int ny = ClampNorm((int)Math.Round(((screenY - b.Top) * 1000.0) / Math.Max(1, b.Height - 1)));
+            return new Point(nx, ny);
+        }
+
+        internal static Color ParseOverlayColor(string hex, Color fallback)
+        {
+            if (string.IsNullOrWhiteSpace(hex)) return fallback;
+            string s = hex.Trim();
+            if (s.StartsWith("#")) s = s.Substring(1);
+            try
+            {
+                if (s.Length == 6)
+                {
+                    int r = Convert.ToInt32(s.Substring(0, 2), 16);
+                    int g = Convert.ToInt32(s.Substring(2, 2), 16);
+                    int b = Convert.ToInt32(s.Substring(4, 2), 16);
+                    return Color.FromArgb(255, r, g, b);
+                }
+                if (s.Length == 8)
+                {
+                    int a = Convert.ToInt32(s.Substring(0, 2), 16);
+                    int r = Convert.ToInt32(s.Substring(2, 2), 16);
+                    int g = Convert.ToInt32(s.Substring(4, 2), 16);
+                    int b = Convert.ToInt32(s.Substring(6, 2), 16);
+                    return Color.FromArgb(a, r, g, b);
+                }
+            }
+            catch { }
+            return fallback;
+        }
+
+        private static ScreenOverlayHost EnsureOverlayHost()
+        {
+            if (_overlayHost == null)
+            {
+                _overlayHost = new ScreenOverlayHost(Emit, (active) =>
+                {
+                    Interlocked.Exchange(ref _annotateInteractive, active ? 1 : 0);
+                });
+            }
+            return _overlayHost;
+        }
+
+        private static List<OverlayShapeSpec> ParseOverlayShapes(Dictionary<string, object> req, Rectangle monBounds, out List<Dictionary<string, object>> mappedPoints)
+        {
+            mappedPoints = new List<Dictionary<string, object>>();
+            var list = new List<OverlayShapeSpec>();
+            object raw;
+            if (req == null || !req.TryGetValue("shapes", out raw) || raw == null) return list;
+            var arr = raw as System.Collections.IEnumerable;
+            if (arr == null || raw is string) return list;
+
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            foreach (var item in arr)
+            {
+                var d = item as Dictionary<string, object>;
+                if (d == null) continue;
+                string type = GetString(d, "type", "ripple").Trim().ToLowerInvariant();
+                if (string.IsNullOrEmpty(type)) type = "ripple";
+
+                var sp = new OverlayShapeSpec();
+                sp.Type = type;
+                sp.Label = GetString(d, "label", GetString(d, "text", ""));
+                sp.Color = ParseOverlayColor(GetString(d, "color", ""), type == "box" || type == "rect" ? Color.FromArgb(255, 56, 189, 248) : Color.FromArgb(255, 16, 185, 129));
+                sp.StrokeWidth = Math.Max(1f, Math.Min(24f, (float)GetDouble(d, "strokeWidth", 3.0)));
+                sp.FillAlpha = Math.Max(0, Math.Min(255, GetInt(d, "fillAlpha", type == "dot" ? 255 : 28)));
+                sp.RadiusPx = Math.Max(4, Math.Min(300, GetInt(d, "radius", 24)));
+                sp.CreatedAtMs = nowMs;
+                int ttl = GetInt(d, "ttlMs", 0);
+                sp.TtlMs = Math.Max(0, Math.Min(600000, ttl));
+                sp.ExpiresAtMs = sp.TtlMs > 0 ? (nowMs + sp.TtlMs) : 0;
+
+                if (type == "box" || type == "rect" || type == "arrow" || type == "line" || type == "drag")
+                {
+                    int nx1 = ClampNorm(GetInt(d, "x1", GetInt(d, "x", 500)));
+                    int ny1 = ClampNorm(GetInt(d, "y1", GetInt(d, "y", 500)));
+                    int nx2 = ClampNorm(GetInt(d, "x2", nx1));
+                    int ny2 = ClampNorm(GetInt(d, "y2", ny1));
+                    Point p1 = NormToScreenPoint(nx1, ny1, monBounds);
+                    Point p2 = NormToScreenPoint(nx2, ny2, monBounds);
+                    sp.P1 = p1;
+                    sp.P2 = p2;
+                    sp.NormX1 = nx1; sp.NormY1 = ny1; sp.NormX2 = nx2; sp.NormY2 = ny2;
+                    mappedPoints.Add(new Dictionary<string, object>
+                    {
+                        { "type", type },
+                        { "normX1", nx1 }, { "normY1", ny1 }, { "screenX1", p1.X }, { "screenY1", p1.Y },
+                        { "normX2", nx2 }, { "normY2", ny2 }, { "screenX2", p2.X }, { "screenY2", p2.Y }
+                    });
+                }
+                else if (type == "polyline")
+                {
+                    object rawPts;
+                    if (d.TryGetValue("points", out rawPts) && rawPts != null)
+                    {
+                        var ptArr = rawPts as System.Collections.IEnumerable;
+                        if (ptArr != null && !(rawPts is string))
+                        {
+                            foreach (var ptObj in ptArr)
+                            {
+                                var pd = ptObj as Dictionary<string, object>;
+                                if (pd == null) continue;
+                                int pnx = ClampNorm(GetInt(pd, "x", 500));
+                                int pny = ClampNorm(GetInt(pd, "y", 500));
+                                sp.Points.Add(NormToScreenPoint(pnx, pny, monBounds));
+                            }
+                        }
+                    }
+                    if (sp.Points.Count < 2) continue;
+                }
+                else
+                {
+                    int nx = ClampNorm(GetInt(d, "x", 500));
+                    int ny = ClampNorm(GetInt(d, "y", 500));
+                    Point p = NormToScreenPoint(nx, ny, monBounds);
+                    sp.P1 = p;
+                    sp.P2 = p;
+                    sp.NormX1 = nx; sp.NormY1 = ny; sp.NormX2 = nx; sp.NormY2 = ny;
+                    sp.RxPx = Math.Max(4, Math.Min(400, GetInt(d, "rx", sp.RadiusPx)));
+                    sp.RyPx = Math.Max(4, Math.Min(400, GetInt(d, "ry", sp.RadiusPx)));
+                    mappedPoints.Add(new Dictionary<string, object>
+                    {
+                        { "type", type },
+                        { "normX", nx }, { "normY", ny }, { "screenX", p.X }, { "screenY", p.Y }
+                    });
+                }
+                list.Add(sp);
+            }
+            return list;
+        }
+
+        private static double GetDouble(Dictionary<string, object> dict, string key, double def)
+        {
+            object v;
+            if (dict != null && dict.TryGetValue(key, out v) && v != null)
+            {
+                double res;
+                if (double.TryParse(Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out res))
+                {
+                    return res;
+                }
+            }
+            return def;
+        }
+
+        private static Dictionary<string, object> HandleOverlayDraw(Dictionary<string, object> req)
+        {
+            var sw = Stopwatch.StartNew();
+            string layer = GetString(req, "layer", "hud").Trim().ToLowerInvariant();
+            bool replace = GetBool(req, "replace", false);
+            bool sync = GetBool(req, "sync", false);
+            Rectangle monBounds = ResolveOverlayMonitorBounds();
+            List<Dictionary<string, object>> mapped;
+            var shapes = ParseOverlayShapes(req, monBounds, out mapped);
+
+            var host = EnsureOverlayHost();
+            var renderStats = host.DrawShapes(layer, shapes, replace, sync, monBounds);
+            sw.Stop();
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "layer", layer },
+                { "count", shapes.Count },
+                { "sync", sync },
+                { "excludeFromCapture", layer != "annotation" },
+                { "monitor", new Dictionary<string, object> { { "left", monBounds.Left }, { "top", monBounds.Top }, { "width", monBounds.Width }, { "height", monBounds.Height } } },
+                { "mapped", mapped },
+                { "renderMs", renderStats.RenderMs },
+                { "bitmapWidth", renderStats.BitmapWidth },
+                { "bitmapHeight", renderStats.BitmapHeight },
+                { "windowLeft", renderStats.WindowLeft },
+                { "windowTop", renderStats.WindowTop },
+                { "totalMs", Math.Round(sw.Elapsed.TotalMilliseconds, 2) }
+            };
+        }
+
+        private static Dictionary<string, object> HandleOverlayAnnotate(Dictionary<string, object> req)
+        {
+            bool active = GetBool(req, "active", true);
+            Color color = ParseOverlayColor(GetString(req, "color", "#ef4444"), Color.FromArgb(255, 239, 68, 68));
+            float strokeWidth = Math.Max(1.5f, Math.Min(16f, (float)GetDouble(req, "strokeWidth", 4.0)));
+            bool autoExit = GetBool(req, "autoExitOnRelease", true);
+            Rectangle monBounds = ResolveOverlayMonitorBounds();
+
+            var host = EnsureOverlayHost();
+            host.SetAnnotateMode(active, color, strokeWidth, autoExit, monBounds);
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "active", active },
+                { "monitor", new Dictionary<string, object> { { "left", monBounds.Left }, { "top", monBounds.Top }, { "width", monBounds.Width }, { "height", monBounds.Height } } }
+            };
+        }
+
+        private static Dictionary<string, object> HandleOverlayClear(Dictionary<string, object> req)
+        {
+            string layer = GetString(req, "layer", "all").Trim().ToLowerInvariant();
+            if (_overlayHost != null)
+            {
+                _overlayHost.Clear(layer);
+            }
+            return new Dictionary<string, object> { { "ok", true }, { "layer", layer } };
+        }
+
+        private static Dictionary<string, object> HandleOverlayStatus()
+        {
+            Rectangle monBounds = ResolveOverlayMonitorBounds();
+            float dpiScale = 1.0f;
+            try
+            {
+                using (var g = Graphics.FromHwnd(IntPtr.Zero)) { dpiScale = g.DpiX / 96.0f; }
+            }
+            catch { }
+
+            var status = _overlayHost != null ? _overlayHost.GetStatus(monBounds) : new Dictionary<string, object>
+            {
+                { "hudCount", 0 },
+                { "annotationCount", 0 },
+                { "annotateInteractive", false },
+                { "annotations", new List<object>() }
+            };
+            status["ok"] = true;
+            status["dpiScale"] = Math.Round(dpiScale, 2);
+            status["monitor"] = new Dictionary<string, object>
+            {
+                { "left", monBounds.Left },
+                { "top", monBounds.Top },
+                { "width", monBounds.Width },
+                { "height", monBounds.Height }
+            };
+            return status;
+        }
+
+        private static Dictionary<string, object> HandleOverlayProbe(Dictionary<string, object> req)
+        {
+            var sw = Stopwatch.StartNew();
+            Rectangle b = ResolveOverlayMonitorBounds();
+            int nx = ClampNorm(GetInt(req, "x", 500));
+            int ny = ClampNorm(GetInt(req, "y", 500));
+            int radiusPx = Math.Max(8, Math.Min(160, GetInt(req, "radiusPx", 48)));
+            Color target = ParseOverlayColor(GetString(req, "color", "#ff00ff"), Color.FromArgb(255, 255, 0, 255));
+            int tol = Math.Max(1, Math.Min(120, GetInt(req, "tolerance", 35)));
+
+            Point expected = NormToScreenPoint(nx, ny, b);
+            int left = Math.Max(b.Left, expected.X - radiusPx);
+            int top = Math.Max(b.Top, expected.Y - radiusPx);
+            int right = Math.Min(b.Right, expected.X + radiusPx + 1);
+            int bottom = Math.Min(b.Bottom, expected.Y + radiusPx + 1);
+            int w = Math.Max(1, right - left);
+            int h = Math.Max(1, bottom - top);
+
+            int matched = 0;
+            double sumX = 0;
+            double sumY = 0;
+
+            IntPtr desktopDc = GetDC(IntPtr.Zero);
+            IntPtr memDc = CreateCompatibleDC(desktopDc);
+            IntPtr hBmp = CreateCompatibleBitmap(desktopDc, w, h);
+            IntPtr oldObj = SelectObject(memDc, hBmp);
+            try
+            {
+                BitBlt(memDc, 0, 0, w, h, desktopDc, left, top, SRCCOPY);
+                using (var bmp = Image.FromHbitmap(hBmp))
+                {
+                    var rect = new Rectangle(0, 0, w, h);
+                    BitmapData bd = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        int stride = bd.Stride;
+                        byte[] buf = new byte[stride * h];
+                        Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                        for (int py = 0; py < h; py++)
+                        {
+                            int row = py * stride;
+                            for (int px = 0; px < w; px++)
+                            {
+                                int idx = row + px * 4;
+                                int cb = buf[idx];
+                                int cg = buf[idx + 1];
+                                int cr = buf[idx + 2];
+                                if (Math.Abs(cr - target.R) <= tol && Math.Abs(cg - target.G) <= tol && Math.Abs(cb - target.B) <= tol)
+                                {
+                                    matched++;
+                                    sumX += (left + px);
+                                    sumY += (top + py);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        bmp.UnlockBits(bd);
+                    }
+                }
+            }
+            finally
+            {
+                SelectObject(memDc, oldObj);
+                DeleteObject(hBmp);
+                DeleteDC(memDc);
+                ReleaseDC(IntPtr.Zero, desktopDc);
+            }
+
+            sw.Stop();
+            double cx = matched > 0 ? (sumX / matched) : -1;
+            double cy = matched > 0 ? (sumY / matched) : -1;
+            double errPx = matched > 0 ? Math.Sqrt((cx - expected.X) * (cx - expected.X) + (cy - expected.Y) * (cy - expected.Y)) : -1;
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "normX", nx },
+                { "normY", ny },
+                { "expectedScreenX", expected.X },
+                { "expectedScreenY", expected.Y },
+                { "matchedPixels", matched },
+                { "centroidScreenX", matched > 0 ? Math.Round(cx, 2) : -1 },
+                { "centroidScreenY", matched > 0 ? Math.Round(cy, 2) : -1 },
+                { "errorPx", matched > 0 ? Math.Round(errPx, 3) : -1 },
+                { "probeMs", Math.Round(sw.Elapsed.TotalMilliseconds, 2) }
+            };
+        }
+
         private static void Emit(Dictionary<string, object> obj)
         {
             string s = Json.Serialize(obj);
@@ -2737,6 +3155,799 @@ namespace SkydiveNative
             {
                 foreach (var b in _spriteCache.Values) { try { b.Dispose(); } catch { } }
                 _spriteCache.Clear();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class OverlayShapeSpec
+    {
+        public string Type; // ripple | click | box | rect | circle | ellipse | arrow | line | drag | polyline | text | dot
+        public Point P1;
+        public Point P2;
+        public int NormX1;
+        public int NormY1;
+        public int NormX2;
+        public int NormY2;
+        public int RadiusPx;
+        public int RxPx;
+        public int RyPx;
+        public float StrokeWidth;
+        public int FillAlpha;
+        public Color Color;
+        public string Label;
+        public long CreatedAtMs;
+        public int TtlMs;
+        public long ExpiresAtMs;
+        public List<Point> Points = new List<Point>();
+    }
+
+    internal struct OverlayRenderStats
+    {
+        public double RenderMs;
+        public int BitmapWidth;
+        public int BitmapHeight;
+        public int WindowLeft;
+        public int WindowTop;
+    }
+
+    internal sealed class ScreenOverlayHost : IDisposable
+    {
+        private readonly Action<Dictionary<string, object>> _emit;
+        private readonly Action<bool> _onAnnotateInteractive;
+        private readonly ManualResetEventSlim _ready = new ManualResetEventSlim(false);
+        private Thread _uiThread;
+        private LayeredOverlayForm _hudForm;
+        private LayeredOverlayForm _annotateForm;
+        private bool _disposed;
+
+        public ScreenOverlayHost(Action<Dictionary<string, object>> emit, Action<bool> onAnnotateInteractive)
+        {
+            _emit = emit;
+            _onAnnotateInteractive = onAnnotateInteractive;
+            _uiThread = new Thread(() =>
+            {
+                Application.EnableVisualStyles();
+                _hudForm = new LayeredOverlayForm(true, _emit, null);
+                _annotateForm = new LayeredOverlayForm(false, _emit, _onAnnotateInteractive);
+                IntPtr h1 = _hudForm.Handle;
+                IntPtr h2 = _annotateForm.Handle;
+                if (h1 == IntPtr.Zero || h2 == IntPtr.Zero) { }
+                _ready.Set();
+                Application.Run();
+            });
+            _uiThread.SetApartmentState(ApartmentState.STA);
+            _uiThread.IsBackground = true;
+            _uiThread.Name = "SkydiveScreenOverlayUI";
+            _uiThread.Start();
+            _ready.Wait(2500);
+        }
+
+        public OverlayRenderStats DrawShapes(string layer, List<OverlayShapeSpec> shapes, bool replace, bool sync, Rectangle monBounds)
+        {
+            var stats = new OverlayRenderStats();
+            if (_disposed) return stats;
+            var form = (layer == "annotation") ? _annotateForm : _hudForm;
+            if (form == null || form.IsDisposed) return stats;
+
+            if (sync)
+            {
+                try
+                {
+                    form.Invoke((Action)(() =>
+                    {
+                        stats = form.AddOrReplaceShapes(shapes, replace, monBounds);
+                    }));
+                }
+                catch { }
+            }
+            else
+            {
+                try
+                {
+                    form.BeginInvoke((Action)(() =>
+                    {
+                        form.AddOrReplaceShapes(shapes, replace, monBounds);
+                    }));
+                }
+                catch { }
+            }
+            return stats;
+        }
+
+        public void SetAnnotateMode(bool active, Color color, float strokeWidth, bool autoExit, Rectangle monBounds)
+        {
+            if (_disposed || _annotateForm == null || _annotateForm.IsDisposed) return;
+            try
+            {
+                _annotateForm.BeginInvoke((Action)(() =>
+                {
+                    _annotateForm.SetInteractiveDrawing(active, color, strokeWidth, autoExit, monBounds);
+                }));
+            }
+            catch { }
+        }
+
+        public void Clear(string layer)
+        {
+            if (_disposed) return;
+            if ((layer == "all" || layer == "hud") && _hudForm != null && !_hudForm.IsDisposed)
+            {
+                try { _hudForm.BeginInvoke((Action)(() => _hudForm.ClearShapes())); } catch { }
+            }
+            if ((layer == "all" || layer == "annotation") && _annotateForm != null && !_annotateForm.IsDisposed)
+            {
+                try { _annotateForm.BeginInvoke((Action)(() => _annotateForm.ClearShapes())); } catch { }
+            }
+        }
+
+        public Dictionary<string, object> GetStatus(Rectangle monBounds)
+        {
+            int hudCount = 0;
+            int annCount = 0;
+            bool interactive = false;
+            var annBoxes = new List<Dictionary<string, object>>();
+            if (!_disposed && _hudForm != null && !_hudForm.IsDisposed)
+            {
+                try
+                {
+                    _hudForm.Invoke((Action)(() =>
+                    {
+                        hudCount = _hudForm.ActiveShapeCount;
+                        annCount = _annotateForm != null ? _annotateForm.ActiveShapeCount : 0;
+                        interactive = _annotateForm != null && _annotateForm.InteractiveDrawing;
+                        if (_annotateForm != null) annBoxes = _annotateForm.GetNormalizedSummaries(monBounds);
+                    }));
+                }
+                catch { }
+            }
+            return new Dictionary<string, object>
+            {
+                { "hudCount", hudCount },
+                { "annotationCount", annCount },
+                { "annotateInteractive", interactive },
+                { "annotations", annBoxes }
+            };
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try
+            {
+                if (_hudForm != null && !_hudForm.IsDisposed)
+                {
+                    _hudForm.BeginInvoke((Action)(() =>
+                    {
+                        if (_annotateForm != null && !_annotateForm.IsDisposed)
+                        {
+                            _annotateForm.ClearShapes();
+                            _annotateForm.Close();
+                        }
+                        _hudForm.ClearShapes();
+                        _hudForm.Close();
+                        Application.ExitThread();
+                    }));
+                }
+            }
+            catch { }
+        }
+    }
+
+    internal sealed class LayeredOverlayForm : Form
+    {
+        private const int WS_EX_TOPMOST = 0x00000008;
+        private const int WS_EX_TRANSPARENT = 0x00000020;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_LAYERED = 0x00080000;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const int WM_MOUSEACTIVATE = 0x0021;
+        private const int MA_NOACTIVATE = 3;
+
+        private readonly bool _excludeFromCapture;
+        private readonly Action<Dictionary<string, object>> _emit;
+        private readonly Action<bool> _onInteractiveChanged;
+        private readonly List<OverlayShapeSpec> _shapes = new List<OverlayShapeSpec>();
+        private readonly System.Windows.Forms.Timer _animTimer;
+
+        private Rectangle _monitorBounds = Screen.PrimaryScreen.Bounds;
+        private bool _interactive = false;
+        private bool _autoExitOnRelease = true;
+        private bool _drawingStroke = false;
+        private Color _penColor = Color.FromArgb(255, 239, 68, 68);
+        private float _penWidth = 4.0f;
+        private OverlayShapeSpec _activeStroke = null;
+        private long _lastInteractiveRenderMs = 0;
+        private bool _shown = false;
+
+        public int ActiveShapeCount { get { return _shapes.Count; } }
+        public bool InteractiveDrawing { get { return _interactive; } }
+
+        public LayeredOverlayForm(bool excludeFromCapture, Action<Dictionary<string, object>> emit, Action<bool> onInteractiveChanged)
+        {
+            _excludeFromCapture = excludeFromCapture;
+            _emit = emit;
+            _onInteractiveChanged = onInteractiveChanged;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Size = new Size(1, 1);
+
+            _animTimer = new System.Windows.Forms.Timer();
+            _animTimer.Interval = 33; // ~30fps smooth fade/ripple
+            _animTimer.Tick += OnAnimTick;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Program.SetCaptureExcluded(Handle, _excludeFromCapture);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_MOUSEACTIVATE)
+            {
+                m.Result = new IntPtr(MA_NOACTIVATE);
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        public OverlayRenderStats AddOrReplaceShapes(List<OverlayShapeSpec> incoming, bool replace, Rectangle monBounds)
+        {
+            _monitorBounds = monBounds;
+            if (replace) _shapes.Clear();
+            if (incoming != null && incoming.Count > 0)
+            {
+                _shapes.AddRange(incoming);
+                if (_shapes.Count > 64)
+                {
+                    _shapes.RemoveRange(0, _shapes.Count - 64);
+                }
+            }
+            var stats = RenderNow();
+            UpdateTimerState();
+            return stats;
+        }
+
+        public void SetInteractiveDrawing(bool active, Color color, float strokeWidth, bool autoExit, Rectangle monBounds)
+        {
+            _monitorBounds = monBounds;
+            _penColor = color;
+            _penWidth = strokeWidth;
+            _autoExitOnRelease = autoExit;
+            _interactive = active;
+            _drawingStroke = false;
+            _activeStroke = null;
+
+            Program.SetWindowClickThrough(Handle, !active);
+            if (_onInteractiveChanged != null) _onInteractiveChanged(active);
+
+            if (active)
+            {
+                Cursor = Cursors.Cross;
+                RenderNow();
+            }
+            else
+            {
+                Cursor = Cursors.Default;
+                RenderNow();
+            }
+            UpdateTimerState();
+        }
+
+        public void ClearShapes()
+        {
+            _shapes.Clear();
+            _drawingStroke = false;
+            _activeStroke = null;
+            if (_interactive)
+            {
+                _interactive = false;
+                Program.SetWindowClickThrough(Handle, true);
+                if (_onInteractiveChanged != null) _onInteractiveChanged(false);
+            }
+            _animTimer.Stop();
+            if (_shown)
+            {
+                _shown = false;
+                Hide();
+            }
+        }
+
+        public List<Dictionary<string, object>> GetNormalizedSummaries(Rectangle monBounds)
+        {
+            var outList = new List<Dictionary<string, object>>();
+            foreach (var sp in _shapes)
+            {
+                Rectangle r = ComputeShapeScreenRect(sp, 1.0f);
+                if (r.IsEmpty) continue;
+                Point tl = Program.ScreenToNormPoint(r.Left, r.Top, monBounds);
+                Point br = Program.ScreenToNormPoint(r.Right, r.Bottom, monBounds);
+                Point ct = Program.ScreenToNormPoint(r.Left + r.Width / 2, r.Top + r.Height / 2, monBounds);
+                outList.Add(new Dictionary<string, object>
+                {
+                    { "type", sp.Type },
+                    { "x1", tl.X }, { "y1", tl.Y }, { "x2", br.X }, { "y2", br.Y },
+                    { "cx", ct.X }, { "cy", ct.Y },
+                    { "label", sp.Label ?? "" }
+                });
+            }
+            return outList;
+        }
+
+        private void OnAnimTick(object sender, EventArgs e)
+        {
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            int before = _shapes.Count;
+            _shapes.RemoveAll(s => s.ExpiresAtMs > 0 && nowMs >= s.ExpiresAtMs);
+            if (_shapes.Count == 0 && !_interactive)
+            {
+                _animTimer.Stop();
+                if (_shown)
+                {
+                    _shown = false;
+                    Hide();
+                }
+                return;
+            }
+            bool anyAnimated = false;
+            foreach (var s in _shapes)
+            {
+                if (s.ExpiresAtMs > 0) { anyAnimated = true; break; }
+            }
+            if (anyAnimated || _shapes.Count != before)
+            {
+                RenderNow();
+            }
+            if (!anyAnimated)
+            {
+                _animTimer.Stop();
+            }
+        }
+
+        private void UpdateTimerState()
+        {
+            bool needTimer = false;
+            foreach (var s in _shapes)
+            {
+                if (s.ExpiresAtMs > 0) { needTimer = true; break; }
+            }
+            if (needTimer && !_animTimer.Enabled) _animTimer.Start();
+            else if (!needTimer && _animTimer.Enabled) _animTimer.Stop();
+        }
+
+        private float GetDpiScale()
+        {
+            try
+            {
+                using (var g = Graphics.FromHwnd(IntPtr.Zero))
+                {
+                    return Math.Max(1.0f, Math.Min(2.5f, g.DpiX / 96.0f));
+                }
+            }
+            catch { return 1.0f; }
+        }
+
+        private Rectangle ComputeShapeScreenRect(OverlayShapeSpec sp, float dpi)
+        {
+            int pad = (int)Math.Ceiling(Math.Max(18f, sp.StrokeWidth * 3f + 12f) * dpi);
+            int labelExtraW = string.IsNullOrEmpty(sp.Label) ? 0 : (int)Math.Ceiling((Math.Min(sp.Label.Length, 28) * 14 + 36) * dpi);
+            int labelExtraH = string.IsNullOrEmpty(sp.Label) ? 0 : (int)Math.Ceiling(32 * dpi);
+
+            if (sp.Type == "polyline" && sp.Points.Count > 0)
+            {
+                int minX = int.MaxValue, minY = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue;
+                foreach (var pt in sp.Points)
+                {
+                    if (pt.X < minX) minX = pt.X;
+                    if (pt.Y < minY) minY = pt.Y;
+                    if (pt.X > maxX) maxX = pt.X;
+                    if (pt.Y > maxY) maxY = pt.Y;
+                }
+                return Rectangle.FromLTRB(minX - pad, minY - pad - labelExtraH, maxX + pad + labelExtraW, maxY + pad);
+            }
+            if (sp.Type == "box" || sp.Type == "rect" || sp.Type == "arrow" || sp.Type == "line" || sp.Type == "drag")
+            {
+                int minX = Math.Min(sp.P1.X, sp.P2.X);
+                int minY = Math.Min(sp.P1.Y, sp.P2.Y);
+                int maxX = Math.Max(sp.P1.X, sp.P2.X);
+                int maxY = Math.Max(sp.P1.Y, sp.P2.Y);
+                return Rectangle.FromLTRB(minX - pad, minY - pad - labelExtraH, maxX + pad + labelExtraW, maxY + pad);
+            }
+            if (sp.Type == "circle" || sp.Type == "ellipse")
+            {
+                int rx = Math.Max(4, sp.RxPx) + pad;
+                int ry = Math.Max(4, sp.RyPx) + pad;
+                return Rectangle.FromLTRB(sp.P1.X - rx, sp.P1.Y - ry - labelExtraH, sp.P1.X + rx + labelExtraW, sp.P1.Y + ry);
+            }
+            if (sp.Type == "text")
+            {
+                int w = Math.Max((int)(120 * dpi), labelExtraW + pad * 2);
+                int h = Math.Max((int)(40 * dpi), labelExtraH + pad);
+                return new Rectangle(sp.P1.X - pad, sp.P1.Y - h / 2, w, h);
+            }
+            int r = Math.Max(16, (int)Math.Ceiling(sp.RadiusPx * 1.9f)) + pad;
+            return Rectangle.FromLTRB(sp.P1.X - r, sp.P1.Y - r - labelExtraH, sp.P1.X + r + labelExtraW, sp.P1.Y + r);
+        }
+
+        private Rectangle ComputeCanvasBounds(float dpi)
+        {
+            if (_interactive) return _monitorBounds;
+            Rectangle union = Rectangle.Empty;
+            foreach (var sp in _shapes)
+            {
+                Rectangle r = ComputeShapeScreenRect(sp, dpi);
+                if (r.IsEmpty) continue;
+                union = union.IsEmpty ? r : Rectangle.Union(union, r);
+            }
+            if (union.IsEmpty) return Rectangle.Empty;
+            union.Intersect(_monitorBounds);
+            if (union.Width < 2 || union.Height < 2) return Rectangle.Empty;
+            return union;
+        }
+
+        private OverlayRenderStats RenderNow()
+        {
+            var stats = new OverlayRenderStats();
+            var sw = Stopwatch.StartNew();
+            float dpi = GetDpiScale();
+            Rectangle canvas = ComputeCanvasBounds(dpi);
+            if (canvas.IsEmpty)
+            {
+                if (_shown)
+                {
+                    _shown = false;
+                    Hide();
+                }
+                sw.Stop();
+                stats.RenderMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2);
+                return stats;
+            }
+
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            using (var bmp = new Bitmap(canvas.Width, canvas.Height, PixelFormat.Format32bppPArgb))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    g.Clear(_interactive ? Color.FromArgb(4, 15, 23, 42) : Color.FromArgb(0, 0, 0, 0));
+
+                    if (_interactive)
+                    {
+                        using (var borderPen = new Pen(Color.FromArgb(215, 56, 189, 248), Math.Max(3f, 3f * dpi)))
+                        {
+                            g.DrawRectangle(borderPen, 2, 2, canvas.Width - 5, canvas.Height - 5);
+                        }
+                        string banner = "✏️ 屏幕画圈模式：按住左键圈出目标 · 松手即让 AI 看见并恢复鼠标穿透 · 右键撤销 · Esc 清空";
+                        using (var font = new Font("Microsoft YaHei UI", 12.5f * dpi, FontStyle.Bold, GraphicsUnit.Pixel))
+                        {
+                            SizeF sz = g.MeasureString(banner, font);
+                            float bw = sz.Width + 28 * dpi;
+                            float bh = sz.Height + 14 * dpi;
+                            float bx = Math.Max(12, (canvas.Width - bw) / 2f);
+                            float by = 14 * dpi;
+                            using (var bg = new SolidBrush(Color.FromArgb(228, 15, 23, 42)))
+                            using (var bd = new Pen(Color.FromArgb(220, 56, 189, 248), 1.5f * dpi))
+                            using (var fg = new SolidBrush(Color.FromArgb(255, 241, 245, 249)))
+                            {
+                                g.FillRectangle(bg, bx, by, bw, bh);
+                                g.DrawRectangle(bd, bx, by, bw, bh);
+                                g.DrawString(banner, font, fg, bx + 14 * dpi, by + 7 * dpi);
+                            }
+                        }
+                    }
+
+                    g.TranslateTransform(-canvas.Left + 0.5f, -canvas.Top + 0.5f);
+                    foreach (var sp in _shapes)
+                    {
+                        DrawShape(g, sp, nowMs, dpi);
+                    }
+                }
+
+                if (!_shown)
+                {
+                    Program.ShowTopMostNoActivate(Handle, canvas);
+                    _shown = true;
+                }
+                Program.ApplyLayeredBitmap(Handle, bmp, canvas.Location);
+            }
+
+            sw.Stop();
+            stats.RenderMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2);
+            stats.BitmapWidth = canvas.Width;
+            stats.BitmapHeight = canvas.Height;
+            stats.WindowLeft = canvas.Left;
+            stats.WindowTop = canvas.Top;
+            return stats;
+        }
+
+        private void DrawShape(Graphics g, OverlayShapeSpec sp, long nowMs, float dpi)
+        {
+            float progress = 0f;
+            float fade = 1.0f;
+            if (sp.ExpiresAtMs > 0 && sp.TtlMs > 0)
+            {
+                progress = Math.Max(0f, Math.Min(1f, (float)(nowMs - sp.CreatedAtMs) / sp.TtlMs));
+                fade = progress < 0.65f ? 1.0f : Math.Max(0.05f, 1.0f - (progress - 0.65f) / 0.35f);
+            }
+            int alpha = Math.Max(12, Math.Min(255, (int)Math.Round(sp.Color.A * fade)));
+            Color mainColor = Color.FromArgb(alpha, sp.Color.R, sp.Color.G, sp.Color.B);
+            Color glowColor = Color.FromArgb(Math.Max(8, alpha / 3), sp.Color.R, sp.Color.G, sp.Color.B);
+
+            if (sp.Type == "dot")
+            {
+                int r = Math.Max(4, sp.RadiusPx);
+                using (var br = new SolidBrush(mainColor))
+                {
+                    g.FillEllipse(br, sp.P1.X - r, sp.P1.Y - r, r * 2, r * 2);
+                }
+                if (!string.IsNullOrEmpty(sp.Label)) DrawBadge(g, sp.P1.X + r + 6, sp.P1.Y - 12, sp.Label, mainColor, dpi);
+                return;
+            }
+
+            if (sp.Type == "ripple" || sp.Type == "click")
+            {
+                float rOuter = sp.RadiusPx * (0.65f + 0.95f * progress);
+                float rInner = Math.Max(5f, sp.RadiusPx * 0.32f);
+                using (var glowPen = new Pen(glowColor, (sp.StrokeWidth + 5f) * dpi))
+                using (var pen = new Pen(mainColor, sp.StrokeWidth * dpi))
+                using (var coreBrush = new SolidBrush(mainColor))
+                {
+                    g.DrawEllipse(glowPen, sp.P1.X - rOuter, sp.P1.Y - rOuter, rOuter * 2f, rOuter * 2f);
+                    g.DrawEllipse(pen, sp.P1.X - rOuter, sp.P1.Y - rOuter, rOuter * 2f, rOuter * 2f);
+                    g.FillEllipse(coreBrush, sp.P1.X - rInner * 0.5f, sp.P1.Y - rInner * 0.5f, rInner, rInner);
+                    float cross = rInner + 6f * dpi;
+                    g.DrawLine(pen, sp.P1.X - cross, sp.P1.Y, sp.P1.X - rInner * 0.6f, sp.P1.Y);
+                    g.DrawLine(pen, sp.P1.X + rInner * 0.6f, sp.P1.Y, sp.P1.X + cross, sp.P1.Y);
+                    g.DrawLine(pen, sp.P1.X, sp.P1.Y - cross, sp.P1.X, sp.P1.Y - rInner * 0.6f);
+                    g.DrawLine(pen, sp.P1.X, sp.P1.Y + rInner * 0.6f, sp.P1.X, sp.P1.Y + cross);
+                }
+                if (!string.IsNullOrEmpty(sp.Label)) DrawBadge(g, sp.P1.X + rOuter + 6, sp.P1.Y - 12 * dpi, sp.Label, mainColor, dpi);
+                return;
+            }
+
+            if (sp.Type == "box" || sp.Type == "rect")
+            {
+                int x = Math.Min(sp.P1.X, sp.P2.X);
+                int y = Math.Min(sp.P1.Y, sp.P2.Y);
+                int w = Math.Max(4, Math.Abs(sp.P2.X - sp.P1.X));
+                int h = Math.Max(4, Math.Abs(sp.P2.Y - sp.P1.Y));
+                if (sp.FillAlpha > 0)
+                {
+                    using (var fill = new SolidBrush(Color.FromArgb((int)(sp.FillAlpha * fade), sp.Color.R, sp.Color.G, sp.Color.B)))
+                    {
+                        g.FillRectangle(fill, x, y, w, h);
+                    }
+                }
+                using (var glow = new Pen(glowColor, (sp.StrokeWidth + 4f) * dpi))
+                using (var pen = new Pen(mainColor, sp.StrokeWidth * dpi))
+                {
+                    g.DrawRectangle(glow, x, y, w, h);
+                    g.DrawRectangle(pen, x, y, w, h);
+                }
+                if (!string.IsNullOrEmpty(sp.Label)) DrawBadge(g, x, y - 24 * dpi, sp.Label, mainColor, dpi);
+                return;
+            }
+
+            if (sp.Type == "circle" || sp.Type == "ellipse")
+            {
+                int rx = Math.Max(4, sp.RxPx);
+                int ry = Math.Max(4, sp.RyPx);
+                if (sp.FillAlpha > 0)
+                {
+                    using (var fill = new SolidBrush(Color.FromArgb((int)(sp.FillAlpha * fade), sp.Color.R, sp.Color.G, sp.Color.B)))
+                    {
+                        g.FillEllipse(fill, sp.P1.X - rx, sp.P1.Y - ry, rx * 2, ry * 2);
+                    }
+                }
+                using (var glow = new Pen(glowColor, (sp.StrokeWidth + 4f) * dpi))
+                using (var pen = new Pen(mainColor, sp.StrokeWidth * dpi))
+                {
+                    g.DrawEllipse(glow, sp.P1.X - rx, sp.P1.Y - ry, rx * 2, ry * 2);
+                    g.DrawEllipse(pen, sp.P1.X - rx, sp.P1.Y - ry, rx * 2, ry * 2);
+                }
+                if (!string.IsNullOrEmpty(sp.Label)) DrawBadge(g, sp.P1.X - rx, sp.P1.Y - ry - 24 * dpi, sp.Label, mainColor, dpi);
+                return;
+            }
+
+            if (sp.Type == "arrow" || sp.Type == "line" || sp.Type == "drag")
+            {
+                using (var glow = new Pen(glowColor, (sp.StrokeWidth + 4f) * dpi))
+                using (var pen = new Pen(mainColor, sp.StrokeWidth * dpi))
+                using (var startBr = new SolidBrush(mainColor))
+                {
+                    glow.StartCap = LineCap.Round;
+                    glow.EndCap = LineCap.Round;
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawLine(glow, sp.P1, sp.P2);
+                    g.DrawLine(pen, sp.P1, sp.P2);
+                    float sr = Math.Max(4f, sp.StrokeWidth * 1.4f);
+                    g.FillEllipse(startBr, sp.P1.X - sr, sp.P1.Y - sr, sr * 2f, sr * 2f);
+
+                    if (sp.Type == "arrow" || sp.Type == "drag")
+                    {
+                        double angle = Math.Atan2(sp.P2.Y - sp.P1.Y, sp.P2.X - sp.P1.X);
+                        double headLen = Math.Max(14.0, sp.StrokeWidth * 4.5) * dpi;
+                        double spread = 0.45;
+                        PointF tip = new PointF(sp.P2.X, sp.P2.Y);
+                        PointF left = new PointF((float)(tip.X - headLen * Math.Cos(angle - spread)), (float)(tip.Y - headLen * Math.Sin(angle - spread)));
+                        PointF right = new PointF((float)(tip.X - headLen * Math.Cos(angle + spread)), (float)(tip.Y - headLen * Math.Sin(angle + spread)));
+                        g.FillPolygon(startBr, new[] { tip, left, right });
+                    }
+                }
+                if (!string.IsNullOrEmpty(sp.Label))
+                {
+                    DrawBadge(g, (sp.P1.X + sp.P2.X) / 2f, (sp.P1.Y + sp.P2.Y) / 2f - 22 * dpi, sp.Label, mainColor, dpi);
+                }
+                return;
+            }
+
+            if (sp.Type == "polyline" && sp.Points.Count >= 2)
+            {
+                Point[] pts = sp.Points.ToArray();
+                using (var glow = new Pen(glowColor, (sp.StrokeWidth + 4f) * dpi))
+                using (var pen = new Pen(mainColor, sp.StrokeWidth * dpi))
+                {
+                    glow.LineJoin = LineJoin.Round;
+                    glow.StartCap = LineCap.Round;
+                    glow.EndCap = LineCap.Round;
+                    pen.LineJoin = LineJoin.Round;
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawLines(glow, pts);
+                    g.DrawLines(pen, pts);
+                }
+                if (!string.IsNullOrEmpty(sp.Label))
+                {
+                    DrawBadge(g, pts[0].X, pts[0].Y - 24 * dpi, sp.Label, mainColor, dpi);
+                }
+                return;
+            }
+
+            if (sp.Type == "text" && !string.IsNullOrEmpty(sp.Label))
+            {
+                DrawBadge(g, sp.P1.X, sp.P1.Y - 12 * dpi, sp.Label, mainColor, dpi);
+            }
+        }
+
+        private void DrawBadge(Graphics g, float x, float y, string text, Color accent, float dpi)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            using (var font = new Font("Microsoft YaHei UI", 11.5f * dpi, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                SizeF sz = g.MeasureString(text, font);
+                float padX = 7f * dpi;
+                float padY = 3.5f * dpi;
+                float rx = Math.Max(_monitorBounds.Left + 4, Math.Min(_monitorBounds.Right - sz.Width - padX * 2 - 4, x));
+                float ry = Math.Max(_monitorBounds.Top + 4, Math.Min(_monitorBounds.Bottom - sz.Height - padY * 2 - 4, y));
+                using (var bg = new SolidBrush(Color.FromArgb(Math.Min(230, (int)accent.A), 15, 23, 42)))
+                using (var bd = new Pen(accent, 1.4f * dpi))
+                using (var fg = new SolidBrush(Color.FromArgb(accent.A, 248, 250, 252)))
+                {
+                    g.FillRectangle(bg, rx, ry, sz.Width + padX * 2, sz.Height + padY * 2);
+                    g.DrawRectangle(bd, rx, ry, sz.Width + padX * 2, sz.Height + padY * 2);
+                    g.DrawString(text, font, fg, rx + padX, ry + padY);
+                }
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (!_interactive) return;
+            if (e.Button == MouseButtons.Right)
+            {
+                if (_shapes.Count > 0)
+                {
+                    _shapes.RemoveAt(_shapes.Count - 1);
+                    RenderNow();
+                }
+                return;
+            }
+            if (e.Button != MouseButtons.Left) return;
+
+            Point scr = Control.MousePosition;
+            _activeStroke = new OverlayShapeSpec
+            {
+                Type = "polyline",
+                Color = _penColor,
+                StrokeWidth = _penWidth,
+                CreatedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                TtlMs = 0,
+                ExpiresAtMs = 0
+            };
+            _activeStroke.Points.Add(scr);
+            _shapes.Add(_activeStroke);
+            _drawingStroke = true;
+            Capture = true;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (!_interactive || !_drawingStroke || _activeStroke == null) return;
+            Point scr = Control.MousePosition;
+            Point last = _activeStroke.Points[_activeStroke.Points.Count - 1];
+            int dx = scr.X - last.X;
+            int dy = scr.Y - last.Y;
+            if (dx * dx + dy * dy < 9) return; // >= 3px sampling for silky speed
+            _activeStroke.Points.Add(scr);
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (nowMs - _lastInteractiveRenderMs >= 16)
+            {
+                _lastInteractiveRenderMs = nowMs;
+                RenderNow();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (!_interactive || !_drawingStroke) return;
+            _drawingStroke = false;
+            Capture = false;
+            if (_activeStroke != null && _activeStroke.Points.Count < 2)
+            {
+                _shapes.Remove(_activeStroke);
+            }
+            _activeStroke = null;
+
+            var summaries = GetNormalizedSummaries(_monitorBounds);
+            if (_autoExitOnRelease)
+            {
+                _interactive = false;
+                Program.SetWindowClickThrough(Handle, true);
+                Cursor = Cursors.Default;
+                if (_onInteractiveChanged != null) _onInteractiveChanged(false);
+            }
+            RenderNow();
+
+            if (_emit != null)
+            {
+                _emit(new Dictionary<string, object>
+                {
+                    { "event", "overlay_annotated" },
+                    { "count", summaries.Count },
+                    { "annotations", summaries },
+                    { "interactive", _interactive },
+                    { "ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }
+                });
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (_interactive && e.KeyCode == Keys.Escape)
+            {
+                ClearShapes();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { _animTimer.Stop(); _animTimer.Dispose(); } catch { }
             }
             base.Dispose(disposing);
         }
