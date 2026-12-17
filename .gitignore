@@ -1,0 +1,5 @@
+node_modules/
+native/bin/
+.skydive-data/
+*.log
+.DS_Store

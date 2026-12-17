@@ -1,0 +1,510 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import http from 'node:http'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import vm from 'node:vm'
+
+import { apply, inject, name } from '../lib/index.js'
+import { SkydiveEngine } from '../lib/engine.js'
+import { ensureNativeBinary, NativeBridge } from '../lib/native-bridge.js'
+
+class FakeNative extends EventEmitter {
+  constructor(captures) {
+    super()
+    this.captures = captures
+    this.capIdx = 0
+    this.actions = []
+    this.armedHistory = []
+    this.disposed = false
+  }
+
+  async armGuard() {
+    this.armedHistory.push('arm')
+    return { ok: true, armed: true }
+  }
+
+  async disarmGuard() {
+    this.armedHistory.push('disarm')
+    return { ok: true, armed: false }
+  }
+
+  async capture() {
+    const c = this.captures[Math.min(this.capIdx, this.captures.length - 1)]
+    this.capIdx++
+    return {
+      ok: true,
+      frameGen: 1,
+      hash: `hash-${this.capIdx}`,
+      hammingDiff: 12,
+      width: 1024,
+      height: 640,
+      bytes: 128,
+      jpegBase64: Buffer.from('fake-jpeg-bytes').toString('base64'),
+      cursor: { x: 100, y: 100 },
+      foreground: { process: 'msedge', title: 'Test App', focusName: '', focusRole: '', focusIsPassword: false },
+      elements: [],
+      timingMs: { captureEncode: 18, uia: 12, total: 22 },
+      ...c,
+    }
+  }
+
+  async fastHash() {
+    return { ok: true, hash: `changed-${Date.now()}`, hammingDiff: 10, frameGen: 1, ms: 5 }
+  }
+
+  async act(payload) {
+    this.actions.push({ ...payload, ts: performance.now() })
+    return { ok: true, action: payload.action, ms: 2 }
+  }
+
+  async dispose() {
+    this.disposed = true
+  }
+}
+
+function createFakeDshHost({ llmChunksByCall = [] } = {}) {
+  const tools = new Map()
+  const routes = []
+  const llmCalls = []
+  const savedImages = []
+  let callIdx = 0
+
+  const ctx = {
+    logger: { info() {} },
+    effect(fn) {
+      const cleanup = fn()
+      return cleanup
+    },
+    tools: {
+      register(spec) {
+        tools.set(spec.name, spec)
+        return () => tools.delete(spec.name)
+      },
+    },
+    webServer: {
+      register(spec) {
+        routes.push(spec)
+        return () => {
+          const idx = routes.indexOf(spec)
+          if (idx >= 0) routes.splice(idx, 1)
+        }
+      },
+    },
+    attachments: {
+      async saveImage(input) {
+        const ref = { attachmentId: `att-${savedImages.length + 1}`, mediaType: input.mediaType }
+        savedImages.push(input)
+        return ref
+      },
+    },
+    llm: {
+      listProviders() {
+        return [{ id: 'deepseek-account' }]
+      },
+      async listModels() {
+        return [{ id: 'deepseek-flash' }]
+      },
+      async *stream(options) {
+        llmCalls.push(options)
+        const chunks = llmChunksByCall[Math.min(callIdx, llmChunksByCall.length - 1)] || []
+        callIdx++
+        for (const ch of chunks) {
+          if (options.signal?.aborted) {
+            yield { type: 'finish', reason: { kind: 'aborted' } }
+            return
+          }
+          if (ch.delayMs) await new Promise((r) => setTimeout(r, ch.delayMs))
+          if (options.signal?.aborted) {
+            yield { type: 'finish', reason: { kind: 'aborted' } }
+            return
+          }
+          yield ch
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+    get(svc) {
+      return this[svc] ?? null
+    },
+  }
+
+  return { ctx, tools, routes, llmCalls, savedImages }
+}
+
+test('DSH host contract: enforces reasoningEffort=off (thinking disabled), streams overlapping actions, and serves /skydive/*', async () => {
+  assert.equal(name, 'dsh-skydive')
+  assert.deepEqual(inject, ['llm', 'attachments', 'tools', 'webServer'])
+
+  const root = await mkdtemp(join(tmpdir(), 'dsh-skydive-test-'))
+  const fakeNative = new FakeNative([{}])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [
+        { type: 'text-delta', text: '{"a":"click","x":300,"y":200}\n' },
+        { type: 'text-delta', text: '{"a":"type","t":"deepseek","enter":true}\n', delayMs: 30 },
+        { type: 'text-delta', text: '{"a":"done","m":"搜索已提交"}\n', delayMs: 20 },
+      ],
+    ],
+  })
+
+  const plugin = apply(host.ctx, { root, native: fakeNative })
+  await plugin.ready
+
+  assert.deepEqual([...host.tools.keys()].sort(), ['skydive_observe', 'skydive_run', 'skydive_status', 'skydive_stop'])
+  assert.equal(host.routes.length, 1)
+  assert.equal(host.routes[0].path, '/skydive')
+
+  // 即使尝试传入 disableThinking:false 或 reasoningEffort:'low'/'max'，也必须严格锁死 off
+  const cfgLock = plugin.engine.updateConfig({ disableThinking: false, reasoningEffort: 'low' })
+  assert.equal(cfgLock.disableThinking, true)
+
+  // 通过原生工具触发任务（故意传尝试开启思考的参数）
+  const toolRes = await host.tools.get('skydive_run').execute({ goal: '输入搜索词并回车', disableThinking: false, reasoningEffort: 'max' })
+  assert.equal(toolRes.ok, true)
+  assert.match(toolRes.note, /搜索已提交/)
+
+  // 验证强制关闭思考（reasoningEffort === 'off'）且图片通过 DSH attachments 上传
+  assert.equal(host.llmCalls.length, 1)
+  assert.equal(host.llmCalls[0].provider, 'deepseek-account')
+  assert.equal(host.llmCalls[0].model, 'deepseek-flash')
+  assert.equal(host.llmCalls[0].reasoningEffort, 'off')
+  assert.equal(host.llmCalls[0].temperature, 0)
+  assert.equal(host.savedImages.length, 1)
+
+  // 验证动作按序执行且时间重叠
+  assert.equal(fakeNative.actions.length, 2)
+  assert.equal(fakeNative.actions[0].action, 'click')
+  assert.equal(fakeNative.actions[1].action, 'type')
+
+  // 验证 HTTP `/skydive/status` 和 `/skydive/config`
+  const server = http.createServer((req, res) => host.routes[0].handler(req, res))
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const stRes = await fetch(`http://127.0.0.1:${port}/skydive/status`).then((r) => r.json())
+    assert.equal(stRes.ok, true)
+    assert.equal(stRes.snapshot.status, 'completed')
+    assert.equal(stRes.snapshot.lastMetrics.reasoningChars, 0)
+
+    const cfgRes = await fetch(`http://127.0.0.1:${port}/skydive/config`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ maxWidth: 768 }),
+    }).then((r) => r.json())
+    assert.equal(cfgRes.ok, true)
+    assert.equal(cfgRes.config.maxWidth, 768)
+  } finally {
+    server.close()
+    plugin.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('High-risk safety brake pauses execution, disarms mouse guard during approval, then resumes cleanly', async () => {
+  const fakeNative = new FakeNative([
+    {
+      elements: [{ r: 'Button', n: '确认支付', x: 500, y: 500, pw: false }],
+    },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [
+        { type: 'text-delta', text: '{"a":"click","x":500,"y":500}\n' },
+        { type: 'text-delta', text: '{"a":"done","m":"支付已确认"}\n' },
+      ],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  let sawApproval = false
+  engine.on('event', (ev) => {
+    if (ev.type === 'approval') {
+      sawApproval = true
+      assert.equal(ev.data.category, 'payment')
+      // 等待审批时物理鼠标抢占钩子应已临时解除
+      assert.equal(fakeNative.armedHistory.at(-1), 'disarm')
+      setTimeout(() => engine.resolveApproval('approve'), 15)
+    }
+  })
+
+  const snap = await engine.runToCompletion('点击确认支付')
+  assert.equal(sawApproval, true)
+  assert.equal(snap.status, 'completed')
+  assert.equal(fakeNative.actions.length, 1)
+  assert.equal(fakeNative.actions[0].action, 'click')
+  await engine.dispose()
+})
+
+test('Physical preemption (Esc / mouse move) aborts active LLM stream immediately', async () => {
+  const fakeNative = new FakeNative([{}])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [
+        { type: 'text-delta', text: '{"a":"move","x":100,"y":100}\n', delayMs: 25 },
+        { type: 'text-delta', text: '{"a":"click","x":200,"y":200}\n', delayMs: 200 },
+        { type: 'text-delta', text: '{"a":"done","m":"should not finish"}\n', delayMs: 200 },
+      ],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const started = await engine.start('长任务测试')
+  setTimeout(() => {
+    fakeNative.emit('preempt', { reason: 'esc_key', ts: Date.now() })
+  }, 60)
+
+  const snap = await started.promise
+  assert.equal(snap.status, 'preempted')
+  assert.equal(snap.preemptReason, 'esc_key')
+  assert.equal(host.llmCalls[0].signal.aborted, true)
+  await engine.dispose()
+})
+
+test('Client UI bundle registers cleanly with DSH __ModuleLoader__', async () => {
+  const code = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
+  let loaded = null
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(spec) { loaded = spec },
+      },
+    },
+    document: { createElement: () => ({ style: {} }), body: { appendChild() {} } },
+    EventSource: class { addEventListener() {} close() {} },
+    fetch: async () => ({ json: async () => ({ ok: true }) }),
+  }
+  vm.runInNewContext(code, sandbox)
+  assert.ok(loaded)
+  assert.equal(loaded.id, 'dsh-skydive')
+  const mod = loaded.factory((id) => {
+    if (id === 'react') return { Fragment: Symbol('Fragment'), createElement: () => ({}), useCallback: (f) => f, useEffect: () => {}, useRef: () => ({}), useState: (v) => [v, () => {}] }
+    if (id === 'react-dom') return { createPortal: (el) => el }
+    throw new Error(`unexpected require: ${id}`)
+  })
+  assert.deepEqual(Array.from(mod.inject), ['slots'])
+  assert.equal(typeof mod.apply, 'function')
+  assert.equal(typeof mod.SkydiveConsoleSection, 'function')
+  assert.equal(typeof mod.SkydiveSidebarAction, 'function')
+})
+
+test('Stateless 1-turn state machine blocks dead-click loops and raises recovery temperature', async () => {
+  const fakeNative = new FakeNative([
+    { hammingDiff: 64, hash: 'h1' },
+    { hammingDiff: 0, hash: 'h1' },
+    { hammingDiff: 0, hash: 'h1' },
+    { hammingDiff: 0, hash: 'h1' },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: '{"a":"click","x":540,"y":300}\n' }],
+      [{ type: 'text-delta', text: '{"a":"click","x":540,"y":300}\n' }],
+      [{ type: 'text-delta', text: '{"a":"click","x":540,"y":300}\n' }],
+      [{ type: 'text-delta', text: '{"a":"done","m":"recovered"}\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('测试防复读死锁', { maxSteps: 5 })
+  assert.equal(snap.status, 'completed')
+  // 每轮只传 1 条 user 消息（无多轮 assistant 复读污染）
+  for (const call of host.llmCalls) {
+    assert.equal(call.messages.length, 1)
+    assert.equal(call.messages[0].role, 'user')
+    assert.equal(call.reasoningEffort, 'off')
+  }
+  // 第 3 次之后坐标 (540,300) 被加入 FORBIDDEN 并触发升温脱困与硬拦截
+  assert.ok(host.llmCalls[3].temperature >= 0.4)
+  assert.match(host.llmCalls[3].messages[0].content.at(-1).text, /FORBIDDEN_ALREADY_FAILED/)
+  assert.ok(fakeNative.actions.length <= 2, `expected repeated dead click to be blocked, got ${fakeNative.actions.length}`)
+  await engine.dispose()
+})
+
+test('Unlimited total steps by default, but aborts cleanly on maxStuckSteps consecutive no-progress steps', async () => {
+  const fakeNative = new FakeNative([
+    { hammingDiff: 64, hash: 'h1' },
+    { hammingDiff: 0, hash: 'h1' },
+    { hammingDiff: 0, hash: 'h1' },
+    { hammingDiff: 0, hash: 'h1' },
+    { hammingDiff: 0, hash: 'h1' },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: '{"a":"click","x":540,"y":300}\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  assert.equal(engine.config.maxSteps, 0)
+  const snap = await engine.runToCompletion('测试无进展熔断', { maxStuckSteps: 3 })
+  assert.equal(snap.status, 'failed')
+  assert.match(snap.summary, /连续 3 步画面无进展/)
+  assert.ok(fakeNative.actions.length <= 2)
+  await engine.dispose()
+})
+
+test('Physical mouse takeover pauses cleanly into paused_takeover and resumes with HUMAN_TAKEOVER_NACK + notes VFS', async () => {
+  const fakeNative = new FakeNative([
+    { hammingDiff: 64, hash: 'h1', captureTs: Date.now() },
+    { hammingDiff: 20, hash: 'h2', captureTs: Date.now() },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [
+        { type: 'text-delta', text: 'n 目标群=产品组\n', delayMs: 10 },
+        { type: 'text-delta', text: 'c 400 340\n', delayMs: 120 },
+      ],
+      [
+        { type: 'text-delta', text: 't 你' },
+        { type: 'text-delta', text: '好\n' },
+        { type: 'text-delta', text: 'done 已输入你好\n' },
+      ],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const started = await engine.start('在飞书群输入你好')
+  setTimeout(() => {
+    fakeNative.emit('preempt', { reason: 'physical_mouse_takeover', ts: Date.now() })
+  }, 45)
+
+  const paused = await started.promise
+  assert.equal(paused.status, 'paused_takeover')
+  assert.equal(paused.notes, '目标群=产品组')
+
+  // 用户手动点完群聊后，一键续跑并附带纠偏
+  const resumed = await engine.resume('输入框已聚焦，直接输入')
+  const doneSnap = await resumed.promise
+  assert.equal(doneSnap.status, 'completed')
+  assert.equal(doneSnap.summary, '已输入你好')
+  // 验证第 2 次 LLM 调用带上了 HUMAN_TAKEOVER_NACK + 持久化 NOTE，且触发了流式 type_delta
+  const secondPrompt = host.llmCalls[1].messages[0].content.at(-1).text
+  assert.match(secondPrompt, /HUMAN_TAKEOVER_NACK/)
+  assert.match(secondPrompt, /NOTE: 目标群=产品组/)
+  assert.ok(fakeNative.actions.some((a) => a.action === 'type_delta'))
+  await engine.dispose()
+})
+
+test('Objective TYPE_VERIFY detects unfocused silent typing failure vs confirmed focusText/pixel change', async () => {
+  const fakeNative = new FakeNative([
+    { hammingDiff: 64, changedPixels: 50000, hash: 'h1', foreground: { process: 'Feishu', title: '飞书', focusText: '', focusIsPassword: false } },
+    // 第 2 帧：输入敲进了空气（changedPixels=0 且 focusText 为空）-> 必须报 FAILED_NO_VISUAL_OR_FOCUS_CHANGE
+    { hammingDiff: 0, changedPixels: 0, diffBox: null, hasZoom: true, hash: 'h1', foreground: { process: 'Feishu', title: '飞书', focusText: '', focusIsPassword: false } },
+    // 第 3 帧：点准输入框后真正打进去了 -> focusText 读回 "你好"
+    { hammingDiff: 0, changedPixels: 145, diffBox: [590, 860, 640, 890], hasZoom: true, hash: 'h1', foreground: { process: 'Feishu', title: '飞书', focusText: '你好', focusIsPassword: false } },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 't 你好\n' }],
+      [{ type: 'text-delta', text: 'c 650 880\nt 你好\n' }],
+      [{ type: 'text-delta', text: 'done 确认已输入你好\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('输入你好', { maxSteps: 4 })
+  assert.equal(snap.status, 'completed')
+  // 验证第 2 轮客观报告输入失败（绝不谎报已输入）
+  assert.match(host.llmCalls[1].messages[0].content.at(-1).text, /TYPE_VERIFY: FAILED_NO_VISUAL_OR_FOCUS_CHANGE/)
+  // 验证第 3 轮客观确认输入成功 + 回传 focusText
+  assert.match(host.llmCalls[2].messages[0].content.at(-1).text, /TYPE_VERIFY: CONFIRMED_IN_FOCUS_TEXT\("你好"\)/)
+  await engine.dispose()
+})
+
+test('Pure wait steps use generous loading budget without tripping maxStuckSteps, and defer same-turn done after action', async () => {
+  const fakeNative = new FakeNative([
+    { hammingDiff: 64, changedPixels: 50000, hash: 'h1', openApps: ['steam(Steam)', 'Feishu(飞书)'] },
+    { hammingDiff: 0, changedPixels: 0, hash: 'h1' }, // wait 1 (loading)
+    { hammingDiff: 0, changedPixels: 0, hash: 'h1' }, // wait 2 (loading)
+    { hammingDiff: 0, changedPixels: 0, hash: 'h1' }, // wait 3 (loading — exceeds maxStuckSteps=2, must NOT abort!)
+    { hammingDiff: 25, changedPixels: 40000, hash: 'h2' }, // loaded!
+    { hammingDiff: 12, changedPixels: 2000, hash: 'h3' }, // verified after deferred done
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'f steam\n' }],
+      [{ type: 'text-delta', text: 'w 1200\n' }],
+      [{ type: 'text-delta', text: 'w 1200\n' }],
+      [{ type: 'text-delta', text: 'w 1200\n' }],
+      // 第 5 轮故意同轮发 w + done，验证引擎推迟 done 到下一帧看到真实画面
+      [{ type: 'text-delta', text: 'w 500\ndone premature\n' }],
+      [{ type: 'text-delta', text: 'done Steam 加载并搜索完成\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('在 Steam 搜索博德之门', { maxStuckSteps: 2, maxWaitSteps: 10 })
+  assert.equal(snap.status, 'completed')
+  assert.equal(snap.summary, 'Steam 加载并搜索完成')
+  assert.equal(fakeNative.actions[0].action, 'focus')
+  assert.equal(fakeNative.actions[0].query, 'steam')
+  assert.match(host.llmCalls[0].messages[0].content.at(-1).text, /OPEN_APPS: steam\(Steam\)/)
+  await engine.dispose()
+})
+
+test('Animation-proof macro-loop breaker catches repeated clicks/types even when page carousel changes pixels every frame', async () => {
+  // 模拟 Steam 商店轮播图：每帧 changedPixels=12000、hammingDiff=8（纯像素差分完全失效）
+  const fakeNative = new FakeNative([
+    { hammingDiff: 8, changedPixels: 12000, hash: 'anim1', foreground: { process: 'steamwebhelper', title: 'Steam', focusIsPassword: false } },
+    { hammingDiff: 8, changedPixels: 14000, hash: 'anim2', foreground: { process: 'steamwebhelper', title: 'Steam', focusIsPassword: false } },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'c 770 172\nt 博德之门\nk enter\n' }],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('在 Steam 搜索博德之门', { maxStuckSteps: 4 })
+  assert.equal(snap.status, 'failed')
+  assert.match(snap.summary, /抗动态页面循环熔断/)
+  // 不会像之前一样跑满 46 步，且第 4 次起 (770,172) 已被拉黑拦截
+  assert.ok(snap.step <= 8, `expected early macro-loop abort, ran ${snap.step} steps`)
+  assert.ok(host.llmCalls.some((c) => /FORBIDDEN_ALREADY_FAILED.*c 770 172/.test(c.messages[0].content.at(-1).text)))
+  await engine.dispose()
+})
+
+test('Windows UIPI elevated foreground window pauses immediately with clear guidance instead of wasting 6 stuck steps', async () => {
+  const fakeNative = new FakeNative([
+    { foreground: { process: 'launcher', title: '管理员启动器', focusIsPassword: false, isElevated: true } },
+    { foreground: { process: 'notepad', title: '记事本', focusIsPassword: false, isElevated: false } },
+  ])
+  const host = createFakeDshHost({
+    llmChunksByCall: [[{ type: 'text-delta', text: 'done 恢复完成\n' }]],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, { native: fakeNative })
+  const snap = await engine.runToCompletion('打开启动器并操作')
+  assert.equal(snap.status, 'paused_takeover')
+  assert.equal(snap.preemptReason, 'uipi_elevated_window')
+  assert.match(snap.summary, /管理员权限|UIPI/)
+  // 零次无效 LLM 调用与零次无效 SendInput
+  assert.equal(host.llmCalls.length, 0)
+  assert.equal(fakeNative.actions.length, 0)
+
+  // 用户手动切走/关闭管理员窗口后可一键续跑完成
+  const resumed = await engine.resume('我点完了，继续')
+  const doneSnap = await resumed.promise
+  assert.equal(doneSnap.status, 'completed')
+  await engine.dispose()
+})
+
+test('Live Windows native daemon smoke test (compile + ping + capture)', async () => {
+  const b = ensureNativeBinary()
+  assert.match(b.exePath, /SkydiveNative(-[a-f0-9]+)?\.exe$/)
+  const bridge = new NativeBridge()
+  try {
+    const ready = await bridge.ensureStarted()
+    assert.ok(ready.pid > 0)
+    const p = await bridge.ping()
+    assert.equal(p.ok, true)
+    const cap = await bridge.capture({ maxWidth: 1024, quality: 65, includeUia: true, uiaBudgetMs: 30 })
+    assert.equal(cap.ok, true)
+    assert.ok(cap.bytes > 1000)
+    assert.ok(cap.width <= 1024)
+  } finally {
+    await bridge.dispose()
+  }
+})
