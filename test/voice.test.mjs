@@ -8,6 +8,7 @@ import { join } from 'node:path'
 
 import { apply } from '../lib/index.js'
 import { SkydiveEngine } from '../lib/engine.js'
+import { streamViaExternalHttp } from '../lib/llm-fast.js'
 import { cleanTranscript, interpretVoiceCommand, getVoiceStatus, transcribeWav } from '../lib/voice.js'
 
 class FakeNative extends EventEmitter {
@@ -428,4 +429,186 @@ test('Full natural voice instructions with zero keywords: idle start, approval+f
   await engine.dispose()
   await engine2.dispose()
   await engine3.dispose()
+})
+
+test('Inline say narration, model-initiated confirm hard gate (approve & skip), and STATE wall-clock header', async () => {
+  // 1. say 边做边报 + confirm 用户同意后继续执行后续动作
+  const fakeNative1 = new FakeNative([{}, {}])
+  const host1 = createFakeHost({
+    llmChunksByCall: [
+      [
+        { type: 'text-delta', text: 'say 正在准备写入文件\n' },
+        { type: 'text-delta', text: 'confirm 即将覆盖 report.txt，确认继续吗\n' },
+        { type: 'text-delta', text: 'k ctrl+s\n' },
+        { type: 'text-delta', text: 'done 已保存\n' },
+      ],
+    ],
+  })
+  const engine1 = new SkydiveEngine(host1.ctx, { native: fakeNative1 })
+  const seenSay = []
+  const seenApprovals = []
+  engine1.on('event', (ev) => {
+    if (ev.type === 'say') seenSay.push(ev.data?.text)
+    if (ev.type === 'approval') {
+      seenApprovals.push(ev.data)
+      setTimeout(() => engine1.resolveApproval('approve'), 10)
+    }
+  })
+
+  const snap1 = await engine1.runToCompletion('保存覆盖 report.txt')
+  assert.equal(snap1.status, 'completed')
+  assert.deepEqual(seenSay, ['正在准备写入文件'])
+  assert.equal(snap1.lastPetReply, '正在准备写入文件')
+  assert.equal(seenApprovals.length, 1)
+  assert.equal(seenApprovals[0].category, 'model_confirm')
+  assert.match(seenApprovals[0].reason, /report\.txt/)
+  assert.equal(fakeNative1.actions.some((a) => a.action === 'key' && a.combo === 'ctrl+s'), true)
+
+  // 验证 STATE 帧头包含 HH:MM:SS 墙钟时间
+  const promptText = host1.llmCalls[0].messages[0].content.at(-1).text
+  assert.match(promptText, /STATE:.*time=\d{2}:\d{2}:\d{2}/)
+
+  // 2. confirm 被用户跳过 (skip) -> 同一轮后续动作必须被丢弃 (dropRemainingTurn)
+  const fakeNative2 = new FakeNative([{}, {}])
+  const host2 = createFakeHost({
+    llmChunksByCall: [
+      [
+        { type: 'text-delta', text: 'confirm 确认执行高风险覆盖吗\n' },
+        { type: 'text-delta', text: 'k ctrl+s\n' },
+      ],
+      [
+        { type: 'text-delta', text: 'done 已跳过覆盖\n' },
+      ],
+    ],
+  })
+  const engine2 = new SkydiveEngine(host2.ctx, { native: fakeNative2 })
+  engine2.on('event', (ev) => {
+    if (ev.type === 'approval') {
+      setTimeout(() => engine2.resolveApproval('skip'), 10)
+    }
+  })
+  const snap2 = await engine2.runToCompletion('确认后保存')
+  assert.equal(snap2.status, 'completed')
+  assert.equal(fakeNative2.actions.some((a) => a.action === 'key' && a.combo === 'ctrl+s'), false)
+
+  await engine1.dispose()
+  await engine2.dispose()
+})
+
+test('External Omni native input_audio WAV pass-through formats DashScope vs vLLM-Omni and bypasses serial STT', async () => {
+  const seenBodies = []
+  const fakeFetch = async (url, init) => {
+    seenBodies.push({ url, body: JSON.parse(init.body) })
+    const sse = 'data: {"choices":[{"delta":{"content":"say 收到你的语音啦\\ndone 已通过 Omni 音频直通完成\\n"}}]}\n\ndata: [DONE]\n\n'
+    const enc = new TextEncoder()
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(enc.encode(sse))
+        controller.close()
+      },
+    })
+    return { ok: true, status: 200, body: stream }
+  }
+
+  const wavB64 = makeFakeWav(640).toString('base64')
+
+  // 1. DashScope 端点 -> data:audio/wav;base64,... + modalities:['text'] + 禁思考
+  const rDash = await streamViaExternalHttp({
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    apiKey: 'sk-test',
+    model: 'qwen3-omni-flash',
+    system: 'sys',
+    turns: [{
+      role: 'user',
+      text: 'STATE: step=1',
+      jpegBase64: Buffer.from('jpg').toString('base64'),
+      wavBase64: wavB64,
+    }],
+    fetchImpl: fakeFetch,
+  })
+  assert.match(rDash.text, /done 已通过 Omni/)
+  const dashBody = seenBodies[0].body
+  assert.deepEqual(dashBody.modalities, ['text'])
+  assert.equal(dashBody.enable_thinking, false)
+  assert.deepEqual(dashBody.thinking, { type: 'disabled' })
+  const dashAudio = dashBody.messages[1].content.find((p) => p.type === 'input_audio')
+  assert.ok(dashAudio, 'DashScope payload should include input_audio block')
+  assert.equal(dashAudio.input_audio.format, 'wav')
+  assert.ok(dashAudio.input_audio.data.startsWith('data:audio/wav;base64,'))
+
+  // 2. 自托管 vLLM-Omni 端点 -> 裸 base64 + modalities:['text']
+  await streamViaExternalHttp({
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    apiKey: '',
+    model: 'Qwen3-Omni-30B-A3B-Instruct',
+    system: 'sys',
+    turns: [{
+      role: 'user',
+      text: 'STATE: step=1',
+      jpegBase64: Buffer.from('jpg').toString('base64'),
+      wavBase64: wavB64,
+    }],
+    fetchImpl: fakeFetch,
+  })
+  const vllmAudio = seenBodies[1].body.messages[1].content.find((p) => p.type === 'input_audio')
+  assert.equal(vllmAudio.input_audio.data, wavB64)
+
+  // 3. HTTP /skydive/voice/utterance 在 external + externalOmniAudio=true 时跳过串行 STT，直通 Omni 音频帧
+  const root = await mkdtemp(join(tmpdir(), 'dsh-skydive-omni-'))
+  const fakeNative = new FakeNative([{}])
+  const host = createFakeHost({ sttTranscripts: ['SHOULD_NOT_BE_CALLED'] })
+  const omniServer = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => { raw += c })
+    req.on('end', () => {
+      seenBodies.push({ url: req.url, body: JSON.parse(raw) })
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('data: {"choices":[{"delta":{"content":"say 听见你说的话啦\\ndone Omni 直通完成\\n"}}]}\n\ndata: [DONE]\n\n')
+    })
+  })
+  await new Promise((r) => omniServer.listen(0, '127.0.0.1', r))
+  const omniPort = omniServer.address().port
+
+  const plugin = apply(host.ctx, {
+    root,
+    native: fakeNative,
+    mode: 'external',
+    externalBaseUrl: `http://127.0.0.1:${omniPort}/v1`,
+    externalModel: 'qwen3-omni-flash',
+    externalOmniAudio: true,
+  })
+  await plugin.ready
+
+  const apiServer = http.createServer((req, res) => host.routes[0].handler(req, res))
+  await new Promise((r) => apiServer.listen(0, '127.0.0.1', r))
+  const apiPort = apiServer.address().port
+
+  try {
+    const utt = await fetch(`http://127.0.0.1:${apiPort}/skydive/voice/utterance`, {
+      method: 'POST',
+      headers: { 'content-type': 'audio/wav' },
+      body: makeFakeWav(1600),
+    }).then((r) => r.json())
+
+    assert.equal(utt.ok, true)
+    assert.equal(utt.intent, 'omni_audio_start')
+    assert.equal(utt.stt.provider, 'omni-direct')
+    assert.equal(utt.stt.sttMs, 0)
+    assert.equal(host.sttCalls.length, 0)
+
+    const finalSnap = await plugin.engine._runPromise
+    assert.equal(finalSnap.status, 'completed')
+    assert.equal(finalSnap.lastPetReply, '听见你说的话啦')
+
+    const lastPayload = seenBodies.at(-1).body
+    const audioPart = lastPayload.messages[1].content.find((p) => p.type === 'input_audio')
+    const textPart = lastPayload.messages[1].content.find((p) => p.type === 'text')
+    assert.ok(audioPart, 'Omni HTTP request should carry input_audio WAV')
+    assert.match(textPart.text, /audio=ATTACHED_LISTEN_NOW/)
+  } finally {
+    apiServer.close()
+    omniServer.close()
+    await plugin.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
 })

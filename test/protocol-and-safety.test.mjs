@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { StreamingActionParser, normalizeAction, parseCommandLine, formatUiaContext } from '../lib/protocol.js'
+import { StreamingActionParser, normalizeAction, parseCommandLine, formatUiaContext, formatActionShort } from '../lib/protocol.js'
 import { assessActionRisk } from '../lib/safety.js'
 import { shouldDecomposeGoal, buildLongHorizonPlan, updateLongHorizonPlan, formatPlanForPrompt } from '../lib/planner.js'
 
@@ -184,4 +184,17 @@ test('Multi-line \\n typing, next milestone command, and long-horizon plan decom
   })
   assert.equal(updated.plan.length, 5)
   assert.equal(updated.activeIndex, 2)
+})
+
+test('Inline say and model-initiated confirm DSL commands parse and format cleanly', () => {
+  const s = parseCommandLine('say 正在切到第2页填写要点')
+  assert.deepEqual(s, { a: 'say', m: '正在切到第2页填写要点' })
+  assert.equal(formatActionShort(s), 'say("正在切到第2页填写要点")')
+
+  const c = parseCommandLine('confirm 即将覆盖已有文件，确认继续吗')
+  assert.deepEqual(c, { a: 'confirm', m: '即将覆盖已有文件，确认继续吗' })
+  assert.equal(formatActionShort(c), 'confirm("即将覆盖已有文件，确认继续吗")')
+
+  assert.equal(parseCommandLine('say   '), null)
+  assert.equal(parseCommandLine('confirm'), null)
 })

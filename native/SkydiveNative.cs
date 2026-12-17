@@ -65,6 +65,7 @@ namespace SkydiveNative
         private const int WM_QUIT = 0x0012;
         private const uint LLKHF_INJECTED = 0x00000010;
         private const uint LLMHF_INJECTED = 0x00000001;
+        private static readonly IntPtr SKYD_EXTRA_TAG = new IntPtr(0x534B5944); // "SKYD" 合成事件专属指纹
         private const int VK_ESCAPE = 0x1B;
         private const int VK_SPACE = 0x20;
         private const int VK_CONTROL = 0x11;
@@ -403,7 +404,7 @@ namespace SkydiveNative
                 if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
                 {
                     var info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
-                    if ((info.flags & LLKHF_INJECTED) == 0)
+                    if (info.dwExtraInfo != SKYD_EXTRA_TAG)
                     {
                         if (info.vkCode == VK_ESCAPE)
                         {
@@ -429,7 +430,7 @@ namespace SkydiveNative
                 if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)
                 {
                     var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                    if ((info.flags & LLMHF_INJECTED) == 0)
+                    if (info.dwExtraInfo != SKYD_EXTRA_TAG)
                     {
                         if (_petVisible == 1)
                         {
@@ -490,6 +491,7 @@ namespace SkydiveNative
                         var u = new INPUT { type = INPUT_KEYBOARD };
                         u.u.ki.wVk = vk;
                         u.u.ki.dwFlags = KEYEVENTF_KEYUP | (ExtendedKeys.Contains(vk) ? KEYEVENTF_EXTENDEDKEY : 0u);
+                        u.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
                         list.Add(u);
                     }
                 }
@@ -497,12 +499,14 @@ namespace SkydiveNative
                 {
                     var mu = new INPUT { type = INPUT_MOUSE };
                     mu.u.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+                    mu.u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
                     list.Add(mu);
                 }
                 if (Interlocked.Exchange(ref _rightMouseHeld, 0) == 1)
                 {
                     var mu = new INPUT { type = INPUT_MOUSE };
                     mu.u.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+                    mu.u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
                     list.Add(mu);
                 }
                 if (list.Count > 0)
@@ -1757,6 +1761,7 @@ namespace SkydiveNative
             inp[0].u.mi.dx = absX;
             inp[0].u.mi.dy = absY;
             inp[0].u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            inp[0].u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
         }
 
@@ -1780,8 +1785,10 @@ namespace SkydiveNative
                 var inp = new INPUT[2];
                 inp[0].type = INPUT_MOUSE;
                 inp[0].u.mi.dwFlags = downFlag;
+                inp[0].u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
                 inp[1].type = INPUT_MOUSE;
                 inp[1].u.mi.dwFlags = upFlag;
+                inp[1].u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
                 SendInput(2, inp, Marshal.SizeOf(typeof(INPUT)));
                 if (i + 1 < count) Thread.Sleep(24);
             }
@@ -1793,6 +1800,7 @@ namespace SkydiveNative
             inp[0].type = INPUT_MOUSE;
             inp[0].u.mi.dwFlags = flags;
             inp[0].u.mi.mouseData = mouseData;
+            inp[0].u.mi.dwExtraInfo = SKYD_EXTRA_TAG;
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
         }
 
@@ -1806,9 +1814,11 @@ namespace SkydiveNative
                 {
                     var enterDown = new INPUT { type = INPUT_KEYBOARD };
                     enterDown.u.ki.wVk = 0x0D;
+                    enterDown.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
                     var enterUp = new INPUT { type = INPUT_KEYBOARD };
                     enterUp.u.ki.wVk = 0x0D;
                     enterUp.u.ki.dwFlags = KEYEVENTF_KEYUP;
+                    enterUp.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
                     list.Add(enterDown);
                     list.Add(enterUp);
                     continue;
@@ -1816,9 +1826,11 @@ namespace SkydiveNative
                 var down = new INPUT { type = INPUT_KEYBOARD };
                 down.u.ki.wScan = ch;
                 down.u.ki.dwFlags = KEYEVENTF_UNICODE;
+                down.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
                 var up = new INPUT { type = INPUT_KEYBOARD };
                 up.u.ki.wScan = ch;
                 up.u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                up.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
                 list.Add(down);
                 list.Add(up);
             }
@@ -1857,6 +1869,7 @@ namespace SkydiveNative
                 var d = new INPUT { type = INPUT_KEYBOARD };
                 d.u.ki.wVk = vks[i];
                 if (ExtendedKeys.Contains(vks[i])) d.u.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+                d.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
                 inputs.Add(d);
             }
             for (int i = vks.Count - 1; i >= 0; i--)
@@ -1864,6 +1877,7 @@ namespace SkydiveNative
                 var u = new INPUT { type = INPUT_KEYBOARD };
                 u.u.ki.wVk = vks[i];
                 u.u.ki.dwFlags = KEYEVENTF_KEYUP | (ExtendedKeys.Contains(vks[i]) ? KEYEVENTF_EXTENDEDKEY : 0u);
+                u.u.ki.dwExtraInfo = SKYD_EXTRA_TAG;
                 inputs.Add(u);
             }
             SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
