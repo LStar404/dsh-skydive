@@ -612,3 +612,94 @@ test('External Omni native input_audio WAV pass-through formats DashScope vs vLL
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('Regression: abort_approval never deadlocks in awaiting_approval, retarget skips pending risk cleanly, and ignore does not approve or derail', async () => {
+  // 1. 复现真实日志故障链：Feishu enter 触发 awaiting_approval -> 语音 abort_approval -> 必须退出到 failed（绝不僵尸死锁在 awaiting_approval）-> 下一句新任务立即起飞！
+  const fakeNative1 = new FakeNative([
+    { foreground: { process: 'Feishu', title: '飞书', focusIsPassword: false } },
+    { foreground: { process: 'explorer', title: '桌面', focusIsPassword: false } },
+  ])
+  const host1 = createFakeHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'k enter\n' }],
+      [{ type: 'text-delta', text: 'done 已打开桌面简历\n' }],
+    ],
+  })
+  const engine1 = new SkydiveEngine(host1.ctx, {
+    native: fakeNative1,
+    voiceInterpretImpl: async ({ prompt }) => {
+      assert.match(prompt, /STATUS: awaiting_approval/)
+      if (prompt.includes('什么')) {
+        return JSON.stringify({ intent: 'ignore', newGoal: '', steer: '', reply: '' })
+      }
+      return JSON.stringify({ intent: 'abort_approval', newGoal: '', steer: '', reply: '好，那先停下来。' })
+    },
+  })
+
+  let approvalFired = false
+  let ignoreRes = null
+  let abortPromise = null
+  engine1.on('event', (ev) => {
+    if (ev.type === 'approval' && !approvalFired) {
+      approvalFired = true
+      setTimeout(async () => {
+        // 先说一句杂音/反问 -> 必须 ignore，绝不批准执行
+        ignoreRes = await engine1.handleVoiceText('什么？嗯。')
+        assert.equal(ignoreRes.intent, 'ignore')
+        assert.equal(engine1.state.status, 'awaiting_approval')
+        // 再说终止 -> 必须彻底脱离 awaiting_approval
+        abortPromise = engine1.handleVoiceText('这太慢了，先停吧')
+      }, 15)
+    }
+  })
+
+  const ended1 = await engine1.runToCompletion('在飞书发消息')
+  const abortRes = await abortPromise
+  assert.equal(ended1.status, 'stopped')
+  assert.equal(engine1.state.status, 'stopped')
+  assert.match(ended1.summary, /用户拒绝高危动作/)
+  assert.equal(abortRes?.intent, 'abort_approval')
+  assert.equal(fakeNative1.actions.some((a) => a.action === 'key' && a.combo === 'enter'), false)
+
+  // 紧接着直接说全新任务 -> 必须以 direct_full_goal 立刻起飞（不再被僵尸 awaiting_approval 拦截！）
+  const nextTask = await engine1.handleVoiceText('帮我打开桌面上的简历文件')
+  assert.equal(nextTask.ok, true)
+  assert.equal(nextTask.intent, 'start')
+  assert.equal(nextTask.routeMode, 'direct_full_goal')
+  const ended2 = await engine1._runPromise
+  assert.equal(ended2.status, 'completed')
+  assert.equal(ended2.summary, '已打开桌面简历')
+
+  // 2. 审批中直接口头切换全新任务（retarget）-> 跳过未批准动作并直接切去执行新目标
+  const fakeNative2 = new FakeNative([
+    { foreground: { process: 'Feishu', title: '飞书', focusIsPassword: false } },
+    { foreground: { process: 'explorer', title: '桌面', focusIsPassword: false } },
+  ])
+  const host2 = createFakeHost({
+    llmChunksByCall: [
+      [{ type: 'text-delta', text: 'k enter\n' }],
+      [{ type: 'text-delta', text: 'done 已切换去打开简历\n' }],
+    ],
+  })
+  const engine2 = new SkydiveEngine(host2.ctx, {
+    native: fakeNative2,
+    voiceInterpretImpl: async () => JSON.stringify({
+      intent: 'retarget',
+      newGoal: '打开桌面上的简历文件',
+      steer: '别发飞书消息了，直接去桌面找简历文件打开',
+      reply: '好呀，这就去桌面打开简历～',
+    }),
+  })
+  engine2.on('event', (ev) => {
+    if (ev.type === 'approval') {
+      setTimeout(() => { engine2.handleVoiceText('桌面是不是有一个简历文件？帮我打开。') }, 15)
+    }
+  })
+  const ended3 = await engine2.runToCompletion('在飞书发消息')
+  assert.equal(ended3.status, 'completed')
+  assert.equal(ended3.goal, '打开桌面上的简历文件')
+  assert.equal(fakeNative2.actions.some((a) => a.action === 'key' && a.combo === 'enter'), false)
+
+  await engine1.dispose()
+  await engine2.dispose()
+})
