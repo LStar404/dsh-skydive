@@ -197,6 +197,7 @@ namespace SkydiveNative
         [DllImport("kernel32.dll", CharSet = CharSet.Auto)] private static extern IntPtr GetModuleHandle(string lpModuleName);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr hObject);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
         [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
         [DllImport("advapi32.dll", SetLastError = true)] private static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, out int TokenInformation, int TokenInformationLength, out int ReturnLength);
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
@@ -822,11 +823,127 @@ namespace SkydiveNative
             return low == "default ime" || low == "msctfime ui" || low == "menu" || low == "hintwnd" || low == "无标题" || low.Contains("_tsf_ui");
         }
 
-        private static IntPtr FindMatchingWindow(string[] needles, string query, out string matchedName, out int matchedScore)
+        private static readonly Dictionary<string, string> _lnkExeCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, long> _lastWakeupByExe = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+        private static string GetProcessExeNameFast(uint pid, Dictionary<uint, string> cache)
+        {
+            if (pid == 0) return "";
+            string cached;
+            if (cache != null && cache.TryGetValue(pid, out cached)) return cached;
+
+            string name = "";
+            IntPtr hProc = IntPtr.Zero;
+            try
+            {
+                hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (hProc != IntPtr.Zero)
+                {
+                    var sb = new StringBuilder(512);
+                    int size = sb.Capacity;
+                    if (QueryFullProcessImageName(hProc, 0, sb, ref size) && size > 0)
+                    {
+                        name = Path.GetFileNameWithoutExtension(sb.ToString());
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hProc != IntPtr.Zero) CloseHandle(hProc);
+            }
+            if (cache != null) cache[pid] = name;
+            return name;
+        }
+
+        private static string ResolveTargetExeName(string launchTarget)
+        {
+            if (string.IsNullOrWhiteSpace(launchTarget)) return "";
+            string t = launchTarget.Trim();
+            if (t.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                string stem = Path.GetFileNameWithoutExtension(t);
+                if (stem.Equals("wt", StringComparison.OrdinalIgnoreCase)) return "WindowsTerminal";
+                if (stem.Equals("calc", StringComparison.OrdinalIgnoreCase)) return "CalculatorApp";
+                return stem;
+            }
+            if (t.StartsWith("steam://", StringComparison.OrdinalIgnoreCase)) return "steam";
+            if (!t.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) return "";
+
+            string cached;
+            if (_lnkExeCache.TryGetValue(t, out cached)) return cached;
+
+            string exeName = "";
+            try
+            {
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                if (shellType != null)
+                {
+                    object shell = Activator.CreateInstance(shellType);
+                    try
+                    {
+                        object sc = shellType.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { t });
+                        if (sc != null)
+                        {
+                            try
+                            {
+                                object tp = sc.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, sc, null);
+                                string targetPath = Convert.ToString(tp ?? "").Trim();
+                                if (!string.IsNullOrEmpty(targetPath))
+                                {
+                                    exeName = Path.GetFileNameWithoutExtension(targetPath);
+                                }
+                            }
+                            finally
+                            {
+                                try { Marshal.FinalReleaseComObject(sc); } catch { }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        try { Marshal.FinalReleaseComObject(shell); } catch { }
+                    }
+                }
+            }
+            catch { }
+            _lnkExeCache[t] = exeName;
+            return exeName;
+        }
+
+        private static bool IsAnyProcessAlive(HashSet<string> exeNames)
+        {
+            if (exeNames == null || exeNames.Count == 0) return false;
+            foreach (var exe in exeNames)
+            {
+                if (string.IsNullOrWhiteSpace(exe)) continue;
+                try
+                {
+                    var ps = Process.GetProcessesByName(exe);
+                    if (ps != null && ps.Length > 0)
+                    {
+                        foreach (var p in ps) { try { p.Dispose(); } catch { } }
+                        return true;
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        private static IntPtr FindMatchingWindowByIdentity(
+            HashSet<string> targetExes,
+            string[] needles,
+            string query,
+            out string matchedName,
+            out int matchedTier,
+            out bool matchedVisible)
         {
             IntPtr bestHwnd = IntPtr.Zero;
             string bestName = "";
+            int bestTier = 0; // 3 = exact exe visible/minimized, 2 = exact exe tray/hidden, 1 = title/fuzzy visible
             int bestScore = int.MinValue;
+            bool bestVis = false;
             var pidCache = new Dictionary<uint, string>();
 
             EnumWindows((hWnd, lParam) =>
@@ -838,19 +955,8 @@ namespace SkydiveNative
 
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
-                string proc;
-                if (!pidCache.TryGetValue(pid, out proc))
-                {
-                    proc = "";
-                    try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
-                    pidCache[pid] = proc;
-                }
+                string proc = GetProcessExeNameFast(pid, pidCache);
                 if (string.IsNullOrEmpty(proc)) return true;
-
-                int procScore = ScoreTextMatch(proc, query, needles);
-                int titleScore = ScoreTextMatch(title, query, needles);
-                int baseScore = Math.Max(procScore, titleScore);
-                if (baseScore == int.MinValue) return true;
 
                 bool vis = IsWindowVisible(hWnd);
                 bool icon = IsIconic(hWnd);
@@ -858,78 +964,111 @@ namespace SkydiveNative
                 GetWindowRect(hWnd, out r);
                 int w = Math.Max(0, r.right - r.left);
                 int h = Math.Max(0, r.bottom - r.top);
+                int area = w * h;
 
-                int finalScore = int.MinValue;
+                bool exactExe = targetExes != null && targetExes.Contains(proc);
+                int tier = 0;
+                int score = int.MinValue;
                 string tag = "";
 
-                // 可见/最小化的正常尺寸窗口（精确进程名命中永远高于快捷方式重复启动；仅局部标题命中不压过精确快捷方式）
-                if ((vis || icon) && (icon || (w >= 200 && h >= 120)))
+                if (exactExe)
                 {
-                    if (procScore > int.MinValue)
+                    if ((vis || icon) && (icon || (w >= 80 && h >= 60)))
                     {
-                        finalScore = Math.Max(baseScore, procScore) + (procScore >= 900 ? 60 : 40);
+                        tier = 3;
+                        score = Math.Min(1000000, area) + (vis ? 50000 : 0);
                     }
-                    else
+                    else if (!vis && !icon && w > 0 && h > 0 && r.left > -10000 && r.top > -10000)
                     {
-                        // 仅标题命中时避免误吸宿主聊天窗口
+                        tier = 2;
+                        score = Math.Min(1000000, area);
+                        tag = " (tray)";
+                    }
+                }
+                else if ((vis || icon) && (icon || (w >= 160 && h >= 100)))
+                {
+                    int procScore = ScoreTextMatch(proc, query, needles);
+                    int titleScore = ScoreTextMatch(title, query, needles);
+                    int baseScore = Math.Max(procScore, titleScore);
+                    if (baseScore > int.MinValue)
+                    {
                         string procLow = proc.ToLowerInvariant();
-                        if (!procLow.Contains("deepseek") && !procLow.Contains("antigravity"))
+                        if (procScore > int.MinValue || (!procLow.Contains("deepseek") && !procLow.Contains("antigravity")))
                         {
-                            finalScore = titleScore;
+                            tier = 1;
+                            score = baseScore + (procScore > int.MinValue ? 100 : 0);
                         }
                     }
                 }
-                // 系统托盘隐藏主窗口（进程名命中且具主窗口尺寸，兼容微信 295x387 等紧凑登录窗）
-                else if (procScore > int.MinValue && !vis && !icon && w >= 240 && h >= 180 && r.left > -10000 && r.top > -10000)
-                {
-                    finalScore = Math.Max(baseScore, procScore) + (procScore >= 900 ? 55 : 20);
-                    tag = " (tray)";
-                }
 
-                if (finalScore > bestScore)
+                if (tier > bestTier || (tier == bestTier && tier > 0 && score > bestScore))
                 {
-                    bestScore = finalScore;
+                    bestTier = tier;
+                    bestScore = score;
                     bestHwnd = hWnd;
+                    bestVis = (vis || icon);
                     bestName = proc + tag + " - " + Truncate(title, 50);
                 }
                 return true;
             }, IntPtr.Zero);
 
             matchedName = bestName;
-            matchedScore = bestScore;
+            matchedTier = bestTier;
+            matchedVisible = bestVis;
             return bestHwnd;
         }
 
-        private static List<string> ListOpenAppSummary()
+        private static void ListAppContext(out List<string> openApps, out List<string> trayApps)
         {
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenOpen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenTray = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var pidCache = new Dictionary<uint, string>();
-            var list = new List<string>();
+            openApps = new List<string>();
+            trayApps = new List<string>();
+
+            var openList = openApps;
+            var trayList = trayApps;
+
             EnumWindows((hWnd, lParam) =>
             {
-                if (!IsWindowVisible(hWnd)) return true;
                 var sb = new StringBuilder(128);
                 if (GetWindowText(hWnd, sb, sb.Capacity) <= 0) return true;
-                string title = Truncate(sb.ToString(), 36);
-                if (string.IsNullOrEmpty(title)) return true;
+                string rawTitle = sb.ToString();
+                if (IsSystemAuxTitle(rawTitle)) return true;
+                string title = Truncate(rawTitle, 36);
+
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
-                string proc;
-                if (!pidCache.TryGetValue(pid, out proc))
-                {
-                    proc = "";
-                    try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
-                    pidCache[pid] = proc;
-                }
-                if (string.IsNullOrEmpty(proc) || proc == "TextInputHost" || proc == "SystemSettings") return true;
+                string proc = GetProcessExeNameFast(pid, pidCache);
+                if (string.IsNullOrEmpty(proc) || proc == "TextInputHost" || proc == "SystemSettings" || proc == "SkydiveNative") return true;
+
+                bool vis = IsWindowVisible(hWnd);
                 string key = proc == "ApplicationFrameHost" ? ("UWP:" + title) : proc;
-                if (seen.Add(key) && list.Count < 14)
+                if (vis)
                 {
-                    list.Add(proc + "(" + title + ")");
+                    if (seenOpen.Add(key) && openList.Count < 14)
+                    {
+                        openList.Add(proc + "(" + title + ")");
+                    }
+                }
+                else
+                {
+                    RECT r;
+                    GetWindowRect(hWnd, out r);
+                    int w = Math.Max(0, r.right - r.left);
+                    int h = Math.Max(0, r.bottom - r.top);
+                    if (w >= 120 && h >= 100 && r.left > -10000 && r.top > -10000 &&
+                        !proc.Equals("explorer", StringComparison.OrdinalIgnoreCase) &&
+                        !proc.Equals("WidgetBoard", StringComparison.OrdinalIgnoreCase) &&
+                        !proc.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
+                        !proc.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) &&
+                        !seenOpen.Contains(key) && seenTray.Add(key) && trayList.Count < 8)
+                    {
+                        trayList.Add(proc + "(" + title + ")");
+                    }
                 }
                 return true;
             }, IntPtr.Zero);
-            return list;
         }
 
         private static Dictionary<string, object> FocusWindowByQuery(string query)
@@ -944,29 +1083,129 @@ namespace SkydiveNative
                 needles = new[] { q.ToLowerInvariant() };
             }
 
-            string matchedName;
-            int winScore;
-            IntPtr matched = FindMatchingWindow(needles, q, out matchedName, out winScore);
-
+            // Phase 1: 解析真实 OS 身份（.lnk -> TargetPath .exe），零魔法加分
             int launchScore;
             List<string> ambiguous;
             string target = FindLaunchTarget(q, needles, out launchScore, out ambiguous);
+            string resolvedExe = ResolveTargetExeName(target);
 
-            // 若已有运行窗口且匹配度不低于快捷方式（避免局部标题的卸载窗压过精确同名主程序快捷方式），优先切窗
-            if (matched != IntPtr.Zero && winScore >= launchScore)
+            var targetExes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(resolvedExe)) targetExes.Add(resolvedExe);
+            if (AppAliases.ContainsKey(q))
+            {
+                foreach (var n in needles)
+                {
+                    if (!string.IsNullOrWhiteSpace(n) && n.Length >= 2) targetExes.Add(n);
+                }
+            }
+            if (targetExes.Count == 0 && q.Length >= 2) targetExes.Add(q);
+
+            // Phase 2: 先按 OS 进程身份匹配已运行窗口（绝不对已运行进程盲目多开！）
+            string matchedName;
+            int matchedTier;
+            bool matchedVis;
+            IntPtr matched = FindMatchingWindowByIdentity(targetExes, needles, q, out matchedName, out matchedTier, out matchedVis);
+
+            // Tier 3: 精确进程已可见/最小化 -> 毫秒级直接切窗
+            if (matched != IntPtr.Zero && matchedTier == 3)
             {
                 bool activated = ForceActivateWindow(matched);
-                if (activated || IsWindowVisible(matched))
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "action", "focus" },
+                    { "launched", false },
+                    { "alreadyRunning", true },
+                    { "activated", activated },
+                    { "matched", matchedName }
+                };
+            }
+
+            // Tier 2: 精确进程在系统托盘/后台存活 -> 先尝试 ShowWindow，再做幂等单实例唤醒（6s 冷却绝不重复多开！）
+            bool exeAlive = (matchedTier == 2) || IsAnyProcessAlive(targetExes);
+            if (exeAlive)
+            {
+                if (matched != IntPtr.Zero)
+                {
+                    bool activated = ForceActivateWindow(matched);
+                    if (activated || IsWindowVisible(matched))
+                    {
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", true },
+                            { "action", "focus" },
+                            { "launched", false },
+                            { "alreadyRunning", true },
+                            { "activated", activated },
+                            { "matched", matchedName }
+                        };
+                    }
+                }
+
+                string exeKey = !string.IsNullOrEmpty(resolvedExe) ? resolvedExe : q;
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                long lastWakeMs;
+                bool recentlyWoken = _lastWakeupByExe.TryGetValue(exeKey, out lastWakeMs) && (nowMs - lastWakeMs) < 6000;
+
+                if (recentlyWoken || string.IsNullOrEmpty(target))
                 {
                     return new Dictionary<string, object>
                     {
                         { "ok", true },
                         { "action", "focus" },
                         { "launched", false },
-                        { "activated", activated },
-                        { "matched", matchedName }
+                        { "alreadyRunning", true },
+                        { "matched", !string.IsNullOrEmpty(matchedName) ? matchedName : (exeKey + " (running)") },
+                        { "note", "process_already_running_skip_relaunch" }
                     };
                 }
+
+                // 针对 WeChat 4.0 等忽略 ShowWindow 的托盘单实例应用：6s 内最多触发一次官方快捷方式唤醒
+                _lastWakeupByExe[exeKey] = nowMs;
+                try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = true }); } catch { }
+                var wakeSw = Stopwatch.StartNew();
+                while (wakeSw.ElapsedMilliseconds < 1200)
+                {
+                    Thread.Sleep(40);
+                    int t2; bool v2;
+                    IntPtr m2 = FindMatchingWindowByIdentity(targetExes, needles, q, out matchedName, out t2, out v2);
+                    if (m2 != IntPtr.Zero && t2 == 3)
+                    {
+                        ForceActivateWindow(m2);
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", true },
+                            { "action", "focus" },
+                            { "launched", false },
+                            { "alreadyRunning", true },
+                            { "wokenViaShortcut", true },
+                            { "matched", matchedName }
+                        };
+                    }
+                }
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "action", "focus" },
+                    { "launched", false },
+                    { "alreadyRunning", true },
+                    { "wokenViaShortcut", true },
+                    { "matched", !string.IsNullOrEmpty(matchedName) ? matchedName : (exeKey + " (waking)") }
+                };
+            }
+
+            // Tier 1: 无精确快捷方式时，允许按可见标题切窗（如浏览器标签/文档标题）
+            if (matched != IntPtr.Zero && matchedTier == 1 && (string.IsNullOrEmpty(target) || launchScore < 900))
+            {
+                bool activated = ForceActivateWindow(matched);
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "action", "focus" },
+                    { "launched", false },
+                    { "activated", activated },
+                    { "matched", matchedName }
+                };
             }
 
             if (string.IsNullOrEmpty(target))
@@ -983,6 +1222,11 @@ namespace SkydiveNative
                 return new Dictionary<string, object> { { "ok", false }, { "error", "window_not_found:" + q } };
             }
 
+            // Phase 3: 确认该程序确实未运行 -> 冷启动一次并登记冷却
+            if (!string.IsNullOrEmpty(resolvedExe))
+            {
+                _lastWakeupByExe[resolvedExe] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            }
             IntPtr startFg = GetForegroundWindow();
             try
             {
@@ -993,26 +1237,26 @@ namespace SkydiveNative
                 return new Dictionary<string, object> { { "ok", false }, { "error", "launch_failed:" + ex.Message } };
             }
 
-            // 最多等 1500ms 直到新窗口弹出并激活
             var launchSw = Stopwatch.StartNew();
-            while (launchSw.ElapsedMilliseconds < 1500)
+            while (launchSw.ElapsedMilliseconds < 1200)
             {
                 Thread.Sleep(40);
                 IntPtr curFg = GetForegroundWindow();
                 if (curFg != IntPtr.Zero && curFg != startFg)
                 {
-                    Thread.Sleep(80);
+                    Thread.Sleep(60);
                     return new Dictionary<string, object>
                     {
                         { "ok", true },
                         { "action", "focus" },
                         { "launched", true },
-                        { "target", target }
+                        { "target", target },
+                        { "resolvedExe", resolvedExe }
                     };
                 }
-                int _s;
-                matched = FindMatchingWindow(needles, q, out matchedName, out _s);
-                if (matched != IntPtr.Zero)
+                int _t; bool _v;
+                matched = FindMatchingWindowByIdentity(targetExes, needles, q, out matchedName, out _t, out _v);
+                if (matched != IntPtr.Zero && _t == 3)
                 {
                     ForceActivateWindow(matched);
                     return new Dictionary<string, object>
@@ -1020,7 +1264,8 @@ namespace SkydiveNative
                         { "ok", true },
                         { "action", "focus" },
                         { "launched", true },
-                        { "matched", matchedName }
+                        { "matched", matchedName },
+                        { "resolvedExe", resolvedExe }
                     };
                 }
             }
@@ -1031,6 +1276,7 @@ namespace SkydiveNative
                 { "action", "focus" },
                 { "launched", true },
                 { "target", target },
+                { "resolvedExe", resolvedExe },
                 { "note", "launched_still_loading" }
             };
         }
@@ -1047,7 +1293,7 @@ namespace SkydiveNative
                 fgTitle = sb.ToString();
                 uint pid;
                 GetWindowThreadProcessId(fgHwnd, out pid);
-                try { fgProc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                fgProc = GetProcessExeNameFast(pid, null);
             }
 
             Screen screen = Screen.PrimaryScreen;
@@ -1453,11 +1699,14 @@ namespace SkydiveNative
             }
             swCap.Stop();
 
-            if (uiaThread != null) uiaThread.Join(uiaBudgetMs + 60);
+            if (uiaThread != null) uiaThread.Join(Math.Max(15, uiaBudgetMs + 15));
 
             int hamming = _hasLastDHash ? HammingDistance(_lastDHash, dhash) : 64;
             _lastDHash = dhash;
             _hasLastDHash = true;
+
+            List<string> openApps, trayApps;
+            ListAppContext(out openApps, out trayApps);
 
             swTotal.Stop();
 
@@ -1496,7 +1745,8 @@ namespace SkydiveNative
                         { "isElevated", IsWindowElevatedAboveUs(fgHwnd) }
                     }
                 },
-                { "openApps", ListOpenAppSummary() },
+                { "openApps", openApps },
+                { "trayApps", trayApps },
                 { "elements", elements },
                 { "timingMs", new Dictionary<string, object>
                     {
@@ -1751,13 +2001,13 @@ namespace SkydiveNative
                                     wokeEarly = true;
                                     break;
                                 }
-                                if (hasStartHash && !_lastMonitorBounds.IsEmpty && (waitSw.ElapsedMilliseconds - lastHashCheckMs) >= 180)
+                                if (hasStartHash && !_lastMonitorBounds.IsEmpty && (waitSw.ElapsedMilliseconds - lastHashCheckMs) >= 120)
                                 {
                                     lastHashCheckMs = waitSw.ElapsedMilliseconds;
                                     using (var small = CaptureScaledGdi(_lastMonitorBounds, 64))
                                     {
                                         ulong ch = ComputeDHash(small);
-                                        if (HammingDistance(startHash, ch) >= 8)
+                                        if (HammingDistance(startHash, ch) >= 4)
                                         {
                                             wokeEarly = true;
                                             break;

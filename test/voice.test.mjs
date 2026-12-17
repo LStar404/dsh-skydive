@@ -703,3 +703,52 @@ test('Regression: abort_approval never deadlocks in awaiting_approval, retarget 
   await engine1.dispose()
   await engine2.dispose()
 })
+
+test('Soft Barge-in ignores ambient filler speech with ZERO interruption while running, and injects TRAY_RUNNING + APP_ALREADY_RUNNING', async () => {
+  const fakeNative = new FakeNative([
+    { openApps: ['msedge(Browser)'], trayApps: ['Weixin(微信)'] },
+    { openApps: ['msedge(Browser)'], trayApps: ['Weixin(微信)'] },
+  ])
+  fakeNative.act = async (payload) => {
+    fakeNative.actions.push(payload)
+    if (payload.action === 'focus') {
+      return { ok: true, action: 'focus', launched: false, alreadyRunning: true, matched: 'Weixin (running)', note: 'process_already_running_skip_relaunch', ms: 4 }
+    }
+    return { ok: true, action: payload.action, ms: 2 }
+  }
+
+  const host = createFakeHost({
+    llmChunksByCall: [
+      [
+        { type: 'text-delta', text: 'f 微信\n', delayMs: 60 },
+      ],
+      [
+        { type: 'text-delta', text: 'done 已知微信已在运行\n' },
+      ],
+    ],
+  })
+
+  const engine = new SkydiveEngine(host.ctx, {
+    native: fakeNative,
+    voiceInterpretImpl: async () => JSON.stringify({ intent: 'ignore', newGoal: '', steer: '', reply: '' }),
+  })
+
+  const started = await engine.start('打开微信')
+  await new Promise((r) => setTimeout(r, 15))
+  // 运行中说一句口头禅 -> Soft Barge-in 必须不打断、不 abort 正在进行的 LLM 流！
+  const soft = await engine.handleVoiceText('嗯。')
+  assert.equal(soft.ok, true)
+  assert.equal(soft.intent, 'soft_ignored')
+  assert.equal(host.llmCalls[0].signal.aborted, false)
+
+  const snap = await started.promise
+  assert.equal(snap.status, 'completed')
+
+  // 验证 TRAY_RUNNING 与 APP_ALREADY_RUNNING 真实注入给模型
+  const prompt1 = host.llmCalls[0].messages[0].content.at(-1).text
+  const prompt2 = host.llmCalls[1].messages[0].content.at(-1).text
+  assert.match(prompt1, /TRAY_RUNNING: Weixin\(微信\)/)
+  assert.match(prompt2, /APP_ALREADY_RUNNING:/)
+
+  await engine.dispose()
+})
