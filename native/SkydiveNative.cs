@@ -1590,19 +1590,22 @@ namespace SkydiveNative
                         int y1 = GetInt(req, "y1", 500);
                         int x2 = GetInt(req, "x2", 500);
                         int y2 = GetInt(req, "y2", 500);
-                        int steps = Math.Max(4, Math.Min(20, GetInt(req, "steps", 8)));
+                        int steps = Math.Max(6, Math.Min(24, GetInt(req, "steps", 12)));
+                        bool wasArmed = (_armed == 1);
                         MoveNorm(x1, y1);
-                        Thread.Sleep(10);
+                        Thread.Sleep(15);
                         Interlocked.Exchange(ref _leftMouseHeld, 1);
                         SendMouseFlags(MOUSEEVENTF_LEFTDOWN, 0);
+                        Thread.Sleep(20);
                         for (int i = 1; i <= steps; i++)
                         {
-                            if (_armed == 0) break;
+                            if (wasArmed && _armed == 0) break;
                             int ix = x1 + (int)Math.Round((x2 - x1) * (i / (double)steps));
                             int iy = y1 + (int)Math.Round((y2 - y1) * (i / (double)steps));
                             MoveNorm(ix, iy);
-                            Thread.Sleep(6);
+                            Thread.Sleep(8);
                         }
+                        Thread.Sleep(18);
                         SendMouseFlags(MOUSEEVENTF_LEFTUP, 0);
                         Interlocked.Exchange(ref _leftMouseHeld, 0);
                         break;

@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { StreamingActionParser, normalizeAction, parseCommandLine, formatUiaContext } from '../lib/protocol.js'
 import { assessActionRisk } from '../lib/safety.js'
+import { shouldDecomposeGoal, buildLongHorizonPlan, updateLongHorizonPlan, formatPlanForPrompt } from '../lib/planner.js'
 
 test('Minimalist text DSL parses compact lines and emits token-level begin/delta before newline', () => {
   const begins = []
@@ -138,4 +139,49 @@ test('safety brake intercepts password fields, destructive clicks/commands, paym
   assert.equal(rStartEnter.safe, true)
   assert.equal(rSafe.safe, true)
   assert.ok(dt < 20, `safety brake should be sub-millisecond, took ${dt}ms`)
+})
+
+test('Multi-line \\n typing, next milestone command, and long-horizon plan decomposition + mid-flight voice revision', async () => {
+  const multi = parseCommandLine('t 强制禁思考\\n透明语音桌宠\\n高危自动刹车')
+  assert.deepEqual(multi, { a: 'type', t: '强制禁思考\n透明语音桌宠\n高危自动刹车', enter: false })
+
+  const nxt = parseCommandLine('next 第一页完成')
+  assert.deepEqual(nxt, { a: 'next', m: '第一页完成' })
+
+  assert.equal(shouldDecomposeGoal('打开计算器'), false)
+  assert.equal(shouldDecomposeGoal('帮我打开 PowerPoint，新建空白演示文稿，第一页写封面，然后新建第二页写三条要点'), true)
+
+  const built = await buildLongHorizonPlan({
+    goal: '帮我打开 PowerPoint，新建空白演示文稿，第一页写封面，然后新建第二页写三条要点',
+    llmCallImpl: async () => JSON.stringify([
+      '打开 PowerPoint 并新建空白演示文稿',
+      '在第 1 页输入封面标题和副标题',
+      '按 Esc 后按 Ctrl+M 新建第 2 页并输入三条要点',
+    ]),
+  })
+  assert.equal(built.items.length, 3)
+
+  const promptBlock = formatPlanForPrompt(built.items, 1)
+  assert.match(promptBlock, /\[DONE\] 1\/3\./)
+  assert.match(promptBlock, /--> \[CURRENT\] 2\/3\./)
+  assert.match(promptBlock, /\[TODO\] 3\/3\./)
+
+  const updated = await updateLongHorizonPlan({
+    currentPlan: built.items,
+    activeIndex: 2,
+    currentGoal: '原任务',
+    userSpoke: '把第一页副标题改一下，再加第三页总结',
+    llmCallImpl: async () => JSON.stringify({
+      plan: [
+        '打开 PowerPoint 并新建空白演示文稿',
+        '在第 1 页输入封面标题和副标题',
+        '切回第 1 页将副标题改为新文案',
+        '按 Esc 后按 Ctrl+M 新建第 2 页并输入三条要点',
+        '按 Esc 后按 Ctrl+M 新建第 3 页写总结',
+      ],
+      activeIndex: 2,
+    }),
+  })
+  assert.equal(updated.plan.length, 5)
+  assert.equal(updated.activeIndex, 2)
 })
