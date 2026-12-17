@@ -7,10 +7,16 @@ An ultra-low-latency, Skydive-style Windows desktop computer-use and OS-level vo
 Built with **zero external npm dependencies**, hardcoded **Thinking OFF** (`reasoningEffort: 'off'`) for minimal TTFT, a pure visual-understanding + native mouse/keyboard paradigm, a resident Win32 native C# daemon, a hardware-composited transparent whale-girl desktop pet, a dual-layer sub-pixel Win32 HUD & freehand screen-circle overlay, Soft Barge-in full natural-language voice steering, a long-horizon milestone planner, and `<1ms` local high-risk safety braking.
 
 <p align="center">
-  <img src="assets/pet/pet-inspect.png" width="110" alt="Inspecting / Running" />
-  <img src="assets/pet/pet-happy.png" width="110" alt="Standby / Completed" />
-  <img src="assets/pet/pet-ask.png" width="110" alt="Awaiting Confirmation / Paused" />
-  <img src="assets/pet/pet-dizzy.png" width="110" alt="Stopped / Failed" />
+  <img src="assets/demo/dsh-skydive-preview.gif" width="760" alt="dsh-skydive Intro Demo" />
+  <br />
+  <sub><a href="assets/demo/dsh-skydive-intro.mp4">🎬 Watch / Download 720p 30fps HD Intro Video (MP4)</a></sub>
+</p>
+
+<p align="center">
+  <img src="assets/pet/pet-inspect.png" width="96" alt="Inspecting / Running" />
+  <img src="assets/pet/pet-happy.png" width="96" alt="Standby / Completed" />
+  <img src="assets/pet/pet-ask.png" width="96" alt="Awaiting Confirmation / Paused" />
+  <img src="assets/pet/pet-dizzy.png" width="96" alt="Stopped / Failed" />
 </p>
 
 ## ✨ Highlights

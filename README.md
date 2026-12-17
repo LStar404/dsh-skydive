@@ -7,10 +7,16 @@
 全程 **零外部 npm 依赖**，强制 **关闭思考（Thinking OFF）** 压低首字延迟，采用纯粹的「视觉理解 + 原生键鼠」范式，结合常驻 Win32 C# 原生守护进程、硬件合成透明鲸鱼娘桌宠、双层亚像素屏幕 HUD / 手绘画圈标注、Soft Barge-in 零关键字自然语音指挥、长程任务里程碑规划器，以及 `<1ms` 本地高危自动刹车。
 
 <p align="center">
-  <img src="assets/pet/pet-inspect.png" width="110" alt="盯屏操控 / 聆听中" />
-  <img src="assets/pet/pet-happy.png" width="110" alt="待命 / 已完成" />
-  <img src="assets/pet/pet-ask.png" width="110" alt="高危确认 / 已暂停" />
-  <img src="assets/pet/pet-dizzy.png" width="110" alt="已急停 / 异常" />
+  <img src="assets/demo/dsh-skydive-preview.gif" width="760" alt="dsh-skydive 介绍演示" />
+  <br />
+  <sub><a href="assets/demo/dsh-skydive-intro.mp4">🎬 点击下载 / 播放 720p 30fps 高清介绍视频 (MP4)</a></sub>
+</p>
+
+<p align="center">
+  <img src="assets/pet/pet-inspect.png" width="96" alt="盯屏操控 / 聆听中" />
+  <img src="assets/pet/pet-happy.png" width="96" alt="待命 / 已完成" />
+  <img src="assets/pet/pet-ask.png" width="96" alt="高危确认 / 已暂停" />
+  <img src="assets/pet/pet-dizzy.png" width="96" alt="已急停 / 异常" />
 </p>
 
 ## ✨ 核心特性
