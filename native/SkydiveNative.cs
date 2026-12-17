@@ -172,6 +172,7 @@ namespace SkydiveNative
         [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
@@ -911,12 +912,32 @@ namespace SkydiveNative
             return exeName;
         }
 
+        private static string GetWindowClassNameFast(IntPtr hWnd)
+        {
+            var sb = new StringBuilder(64);
+            int len = GetClassName(hWnd, sb, sb.Capacity);
+            return len > 0 ? sb.ToString() : "";
+        }
+
+        private static bool IsShellDesktopOrTaskbarClass(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            return cls.Equals("Progman", StringComparison.OrdinalIgnoreCase) ||
+                   cls.Equals("WorkerW", StringComparison.OrdinalIgnoreCase) ||
+                   cls.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                   cls.Equals("Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                   cls.Equals("NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
+                   cls.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static bool IsAnyProcessAlive(HashSet<string> exeNames)
         {
             if (exeNames == null || exeNames.Count == 0) return false;
             foreach (var exe in exeNames)
             {
                 if (string.IsNullOrWhiteSpace(exe)) continue;
+                // explorer.exe 永远作为桌面/任务栏外壳常驻，不能仅凭进程存活就认为已打开「文件资源管理器」窗口（必须看 CabinetWClass 窗口）
+                if (exe.Equals("explorer", StringComparison.OrdinalIgnoreCase)) continue;
                 try
                 {
                     var ps = Process.GetProcessesByName(exe);
@@ -953,10 +974,18 @@ namespace SkydiveNative
                 string title = sb.ToString();
                 if (IsSystemAuxTitle(title)) return true;
 
+                string cls = GetWindowClassNameFast(hWnd);
+                if (IsShellDesktopOrTaskbarClass(cls)) return true;
+
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
                 string proc = GetProcessExeNameFast(pid, pidCache);
                 if (string.IsNullOrEmpty(proc)) return true;
+                // explorer.exe 仅认真实文件夹窗口 CabinetWClass，绝不误匹配桌面/外壳宿主窗口
+                if (proc.Equals("explorer", StringComparison.OrdinalIgnoreCase) && !cls.Equals("CabinetWClass", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
 
                 bool vis = IsWindowVisible(hWnd);
                 bool icon = IsIconic(hWnd);
@@ -1035,12 +1064,15 @@ namespace SkydiveNative
                 if (GetWindowText(hWnd, sb, sb.Capacity) <= 0) return true;
                 string rawTitle = sb.ToString();
                 if (IsSystemAuxTitle(rawTitle)) return true;
+                string cls = GetWindowClassNameFast(hWnd);
+                if (IsShellDesktopOrTaskbarClass(cls)) return true;
                 string title = Truncate(rawTitle, 36);
 
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
                 string proc = GetProcessExeNameFast(pid, pidCache);
                 if (string.IsNullOrEmpty(proc) || proc == "TextInputHost" || proc == "SystemSettings" || proc == "SkydiveNative") return true;
+                if (proc.Equals("explorer", StringComparison.OrdinalIgnoreCase) && !cls.Equals("CabinetWClass", StringComparison.OrdinalIgnoreCase)) return true;
 
                 bool vis = IsWindowVisible(hWnd);
                 string key = proc == "ApplicationFrameHost" ? ("UWP:" + title) : proc;
