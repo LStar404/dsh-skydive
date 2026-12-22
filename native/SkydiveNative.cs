@@ -1747,6 +1747,12 @@ namespace SkydiveNative
 
             swTotal.Stop();
 
+            uint fgPid = 0;
+            if (fgHwnd != IntPtr.Zero)
+            {
+                try { GetWindowThreadProcessId(fgHwnd, out fgPid); } catch { }
+            }
+
             return new Dictionary<string, object>
             {
                 { "ok", true },
@@ -1778,6 +1784,8 @@ namespace SkydiveNative
                     {
                         { "title", Truncate(fgTitle, 100) },
                         { "process", fgProc },
+                        { "pid", (int)fgPid },
+                        { "handle", fgHwnd.ToInt64().ToString() },
                         { "focusName", focusName },
                         { "focusRole", focusRole },
                         { "focusText", focusText },
@@ -1860,7 +1868,7 @@ namespace SkydiveNative
                         if (!string.IsNullOrEmpty(trimmedVal)) val = Truncate(trimmedVal, 48);
                     }
                 }
-                if (info.ControlType == ControlType.CheckBox || info.ControlType == ControlType.Button)
+                if (info.ControlType == ControlType.CheckBox || info.ControlType == ControlType.Button || info.ControlType == ControlType.MenuItem)
                 {
                     object rawTog = el.GetCachedPropertyValue(TogglePattern.ToggleStateProperty, true);
                     if (rawTog is ToggleState)
@@ -1879,7 +1887,7 @@ namespace SkydiveNative
                         else if (isSel) selected = true;
                     }
                 }
-                if (info.ControlType == ControlType.ComboBox)
+                if (info.ControlType == ControlType.ComboBox || info.ControlType == ControlType.Button || info.ControlType == ControlType.TreeItem)
                 {
                     object rawExp = el.GetCachedPropertyValue(ExpandCollapsePattern.ExpandCollapseStateProperty, true);
                     if (rawExp is ExpandCollapseState)
@@ -1953,7 +1961,7 @@ namespace SkydiveNative
             queue.Enqueue(root);
             int expanded = 0;
 
-            while (queue.Count > 0 && output.Count < maxNodes && expanded < 70)
+            while (queue.Count > 0 && output.Count < maxNodes && expanded < 95)
             {
                 if (sw.ElapsedMilliseconds >= budgetMs) break;
                 var cur = queue.Dequeue();
@@ -1971,7 +1979,7 @@ namespace SkydiveNative
                 try { children = cachedNode.CachedChildren; } catch { continue; }
                 if (children == null) continue;
 
-                int limit = Math.Min(children.Count, 50);
+                int limit = Math.Min(children.Count, 120);
                 for (int i = 0; i < limit && output.Count < maxNodes; i++)
                 {
                     if (sw.ElapsedMilliseconds >= budgetMs) break;
@@ -1987,16 +1995,16 @@ namespace SkydiveNative
                             cRect.Width >= 10 && cRect.Height >= 10 &&
                             cRect.Right >= monitorBounds.Left && cRect.Left <= monitorBounds.Right &&
                             cRect.Bottom >= monitorBounds.Top && cRect.Top <= monitorBounds.Bottom;
-                        if (containerVisible && queue.Count < 140)
+                        if (containerVisible && queue.Count < 180)
                         {
                             var ct = info.ControlType;
                             bool isHeavyList = (ct == ControlType.DataGrid || ct == ControlType.Tree);
                             if (ct == ControlType.Pane || ct == ControlType.Group || ct == ControlType.Window ||
                                 ct == ControlType.Custom || ct == ControlType.ToolBar || ct == ControlType.Tab ||
                                 ct == ControlType.Menu || ct == ControlType.MenuBar ||
-                                ct == ControlType.Document ||
-                                (ct == ControlType.List && output.Count < 18) ||
-                                (isHeavyList && output.Count < 10))
+                                ct == ControlType.Document || ct == ControlType.Table || ct == ControlType.DataItem ||
+                                (ct == ControlType.List && output.Count < 24) ||
+                                (isHeavyList && output.Count < 16))
                             {
                                 queue.Enqueue(child);
                             }
@@ -2543,6 +2551,32 @@ namespace SkydiveNative
                     case "key":
                     {
                         string combo = GetString(req, "combo", "");
+                        string expectedFgHandle = GetString(req, "expectedFgHandle", "");
+                        int expectedFgPid = GetInt(req, "expectedFgPid", 0);
+                        if (!string.IsNullOrEmpty(expectedFgHandle) || expectedFgPid > 0)
+                        {
+                            IntPtr curFg = GetForegroundWindow();
+                            string curHandle = curFg.ToInt64().ToString();
+                            uint curPid = 0;
+                            if (curFg != IntPtr.Zero)
+                            {
+                                try { GetWindowThreadProcessId(curFg, out curPid); } catch { }
+                            }
+                            bool handleMismatch = !string.IsNullOrEmpty(expectedFgHandle) && expectedFgHandle != "0" && !string.Equals(curHandle, expectedFgHandle, StringComparison.Ordinal);
+                            bool pidMismatch = expectedFgPid > 0 && (int)curPid != expectedFgPid;
+                            if (pidMismatch || (expectedFgPid <= 0 && handleMismatch))
+                            {
+                                return new Dictionary<string, object>
+                                {
+                                    { "ok", false },
+                                    { "error", "fg_window_changed" },
+                                    { "expectedFgHandle", expectedFgHandle },
+                                    { "actualFgHandle", curHandle },
+                                    { "expectedFgPid", expectedFgPid },
+                                    { "actualFgPid", (int)curPid }
+                                };
+                            }
+                        }
                         if (!string.IsNullOrEmpty(combo)) SendKeyCombo(combo);
                         break;
                     }
@@ -2550,11 +2584,12 @@ namespace SkydiveNative
                     case "wait":
                     {
                         int ms = Math.Max(0, Math.Min(4000, GetInt(req, "ms", 300)));
+                        bool smart = GetBool(req, "smart", true);
                         var waitSw = Stopwatch.StartNew();
                         IntPtr startFg = GetForegroundWindow();
                         ulong startHash = 0;
                         bool hasStartHash = false;
-                        if (!_lastMonitorBounds.IsEmpty)
+                        if (smart && !_lastMonitorBounds.IsEmpty)
                         {
                             using (var initSmall = CaptureScaledGdi(_lastMonitorBounds, 64))
                             {
@@ -2574,8 +2609,10 @@ namespace SkydiveNative
                             if (rem <= 0) break;
                             Thread.Sleep((int)Math.Min(25, rem));
 
-                            // 至少等 120ms 后监测窗口切换或画面大幅变化；一旦检测到变化，再确认一拍动画稳定（最多 240ms）再早醒，避免截到半动画残帧与过期 UIA！
-                            if (waitSw.ElapsedMilliseconds >= 120)
+                            if (!smart) continue;
+
+                            // 50ms 起监测前台弹窗/焦点窗口切换；120ms 起监测像素差分；变化后再等一拍动画稳定后早醒
+                            if (waitSw.ElapsedMilliseconds >= 50)
                             {
                                 if (!changeDetected)
                                 {
@@ -2591,7 +2628,7 @@ namespace SkydiveNative
                                         }
                                         continue;
                                     }
-                                    if (hasStartHash && !_lastMonitorBounds.IsEmpty && (waitSw.ElapsedMilliseconds - lastHashCheckMs) >= 100)
+                                    if (waitSw.ElapsedMilliseconds >= 120 && hasStartHash && !_lastMonitorBounds.IsEmpty && (waitSw.ElapsedMilliseconds - lastHashCheckMs) >= 100)
                                     {
                                         lastHashCheckMs = waitSw.ElapsedMilliseconds;
                                         using (var small = CaptureScaledGdi(_lastMonitorBounds, 64))
